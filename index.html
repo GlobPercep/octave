@@ -5,7 +5,7 @@
 <title>Octave</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="Live conversation transcripts and translation in nine languages.">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://raw.githubusercontent.com/GlobPercep/octave/offline/ https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#ffffff">
 <meta name="color-scheme" content="light">
 <meta name="mobile-web-app-capable" content="yes">
@@ -67,6 +67,7 @@
     <div class="aside">
       <button class="quiet" id="pending" hidden></button>
       <button class="quiet" id="demo">Watch a demo</button>
+      <button class="quiet" id="getReady" hidden>Use it without internet</button>
       <button class="quiet" id="install" hidden>Install the app</button>
     </div>
   </footer>
@@ -135,11 +136,24 @@
   <div class="row tall"><label for="words">Names and words<small>People, places or medicines you will mention. Octave listens for them and spells them your way.</small></label><textarea id="words" rows="2" placeholder="Priyanka, Hang Hau, metformin" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea></div>
   <label class="row"><span>Translate mid-sentence<small>Shows a draft while someone is still talking. Uses more of your allowance.</small></span><input type="checkbox" class="switch" id="early"></label>
   <label class="row"><span>Use Gemini 4 Neon<small id="bestState"></small></span><input type="checkbox" class="switch" id="best"></label>
+  <div class="row"><span>Without internet<small id="offlineState"></small></span><button class="second" id="openOffline">Choose</button></div>
   <div class="row"><span>Google key<small id="keyState"></small></span><button class="second" id="changeKey"></button></div>
   <div class="row" id="installRow"><span>Install on this device<small id="installHow"></small></span></div>
   <div class="row"><span id="version"></span><button class="second" id="update" aria-label="Check for updates">Check</button></div>
   <div class="row"><span>See how it works</span><button class="second" id="demoAgain">Watch demo</button></div>
   <p class="fine">Conversations are saved on this device only. Octave updates itself when you open it.</p>
+</dialog>
+
+<dialog id="offline" class="sheet" aria-labelledby="offlineTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="offlineTitle">Use Octave without internet</h2>
+  <p class="lead">Download the languages you need, and Octave listens and translates on this device alone. It makes more mistakes than online, so it goes over everything again when you’re back.</p>
+  <div class="note" id="offlineFirst" hidden><strong>Install first.</strong> In Safari, tap <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-share"/></svg> Share, then <b>Add to Home Screen</b>, and download from there. The installed app can’t see what you download here.</div>
+  <div class="chips" role="group" aria-labelledby="offlineTitle"></div>
+  <p class="fine" id="offlineNote" role="status"></p>
+  <div class="progress" role="progressbar" aria-label="Download" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+  <p class="problem" id="offlineProblem" role="alert"></p>
+  <button class="cta" id="getOffline" type="button"><span>Download</span></button>
 </dialog>
 
 <dialog id="langs" class="sheet" aria-labelledby="langsTitle">

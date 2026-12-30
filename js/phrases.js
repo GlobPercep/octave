@@ -96,3 +96,11 @@ export function findPhrases(query, langs) {
   const fits = (g, p) => { const all = fold([g.name, p.en, ...langs.map((l) => p[l])].join(' ')); return words.every((w) => all.includes(w)); };
   return PHRASES.map((g) => ({ ...g, list: g.list.filter((p) => fits(g, p)) })).filter((g) => g.list.length);
 }
+
+const bare = (s) => s.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '');
+let index;
+/** A line that is one of these phrases, word for word, in another language. */
+export function knownPhrase(text, from, to) {
+  index ??= new Map(PHRASES.flatMap((g) => g.list.flatMap((p) => PHRASE_ORDER.map((l) => [`${l} ${bare(p[l])}`, p]))));
+  return index.get(`${from} ${bare(text)}`)?.[to] || null;
+}

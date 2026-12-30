@@ -9,7 +9,11 @@ import { Translator, Reviewer, buildRequest, readRows } from '../js/translator.j
 import { correct, numberTrouble, numbersIn, wrongLanguage } from '../js/checks.js';
 import { buildRecap } from '../js/recap.js';
 import { Keeper, SCRIBE, LISTENERS, hear, toWav } from '../js/clips.js';
-import { PHRASES, findPhrases } from '../js/phrases.js';
+import { PHRASES, findPhrases, knownPhrase } from '../js/phrases.js';
+import { Fbank, stack, levelOut, Pieces, sentences, neat, SenseVoice, FastConformer, Zipformer, Translation, voiced } from '../js/engine.js';
+import { Han, toMandarin } from '../js/cantonese.js';
+import { PACKS } from '../js/packs.js';
+import { listenersFor, choose, packsFor, partsOf } from '../js/packs-plan.js';
 import { tooNoisy } from '../js/mic.js';
 import { DEMO } from '../js/demo.js';
 
@@ -583,6 +587,121 @@ test('checking a key', async () => {
   assert.equal(await checkKey('a', async () => ({ ok: true })), 'ok');
   assert.equal(await checkKey('a', async () => refusal(400, { status: 'INVALID_ARGUMENT', message: 'API key not valid.' })), 'key');
   assert.equal(await checkKey('a', async () => { throw new TypeError('offline'); }), 'network');
+});
+
+/* ---------- on the device ---------- */
+
+const tone = (hz, secs, loud = 8000) => Int16Array.from({ length: secs * 16000 }, (_, i) => Math.sin((2 * Math.PI * hz * i) / 16000) * loud);
+
+test('sound to features: a tone lights up its own band, in every way the models want it', () => {
+  for (const kind of [{ window: 'hamming', edges: true, loud: 32768 }, { window: 'povey', high: 7600 }, { window: 'hann', scale: 'slaney', low: 0, centre: false, whole: true }]) {
+    const peak = (hz) => { const { data, frames } = new Fbank(kind).run(tone(hz, 0.5)); assert.ok(Math.abs(frames - 50) <= 2); const row = [...data.slice(20 * 80, 21 * 80)]; return row.indexOf(Math.max(...row)); };
+    assert.ok(peak(300) < peak(1000) && peak(1000) < peak(3000) && peak(3000) < peak(6000), kind.window);
+  }
+  // Kaldi's own numbers for the band of a 1000 Hz tone: 1127 ln(1 + f / 700), 82 edges from 20 to 8000 Hz.
+  const mel = (f) => 1127 * Math.log(1 + f / 700), { data } = new Fbank({ window: 'hamming', edges: true }).run(tone(1000, 0.1));
+  const want = (mel(1000) - mel(20)) / ((mel(8000) - mel(20)) / 81) - 1, row = [...data.slice(0, 80)];
+  assert.ok(Math.abs(row.indexOf(Math.max(...row)) - want) <= 1);
+  const flat = new Fbank({ window: 'hann', scale: 'slaney' }).run(tone(500, 1));
+  levelOut(flat);
+  let sum = 0;
+  for (let f = 0; f < flat.frames; f++) sum += flat.data[f * 80 + 5];
+  assert.ok(Math.abs(sum / flat.frames) < 1e-4);
+  const { frames, data: wide } = stack({ data: Float32Array.from({ length: 800 }, (_, i) => Math.floor(i / 80)), frames: 10 }, new Float32Array(560), new Float32Array(560).fill(1));
+  assert.deepEqual([frames, ...[0, 3, 6].map((k) => wide[k * 80]), wide[560], wide[560 + 6 * 80]], [2, 0, 0, 3, 3, 9]);
+  assert.equal(new Fbank({ window: 'povey' }).run(new Int16Array(0)).frames, 0);
+});
+
+// Stands in for ONNX Runtime: a session answers with whatever it is told to.
+class Tensor { constructor(type, data, dims) { Object.assign(this, { type, data, dims }); } dispose() { assert.ok(!this.gone, 'freed twice'); this.gone = true; } }
+const say = (ids, size, blank = 0) => { const d = new Float32Array(ids.length * size).fill(-20); ids.forEach((id, t) => { d[t * size + (id ?? blank)] = 0; }); return new Tensor('float32', d, [1, ids.length, size]); };
+
+test('the listeners write down what their models say, in the likeliest of the languages asked for', async () => {
+  const tokens = ['<blank>', '<|zh|>', '<|en|>', '<|yue|>', '<|ja|>', '<|ko|>', '▁hel', 'lo', '你'];
+  const asked = [];
+  const sense = new SenseVoice({ Tensor }, { run: async (x) => { asked.push(x.language.data[0]); return { logits: say([2, 0, 0, 0, 6, 6, 0, 7, 7, null], 9) }; } }, { tokens, mean: new Float32Array(560), spread: new Float32Array(560).fill(1) });
+  assert.deepEqual([asked, (({ text, lang }) => [text, lang])(await sense.hear(tone(400, 1), ['zh', 'en']))], [[0], ['hello', 'en']]);
+  await sense.hear(tone(400, 1), ['ko']);
+  assert.equal(asked[1], 12);
+  // One block of 256 symbols per language; French is the fourth, Spanish the third.
+  const names = Array.from({ length: 2561 }, (_, i) => `▁${i}`);
+  const nemo = new FastConformer({ Tensor }, { run: async () => ({ logprobs: say([3 * 256 + 5, null, 3 * 256 + 6], 2561, 2560) }) }, { tokens: names });
+  const heard = await nemo.hear(tone(400, 1), ['en', 'fr', 'es']);
+  assert.deepEqual([heard.lang, heard.text], ['fr', '773 774']);
+  let step = 0;
+  const thai = new Zipformer({ Tensor }, { encoder: { run: async () => ({ encoder_out: new Tensor('float32', new Float32Array(12), [1, 3, 4]), encoder_out_lens: new Tensor('int64', [3n], [1]) }) },
+    decoder: { run: async () => ({ decoder_out: new Tensor('float32', new Float32Array(4), [1, 4]) }) }, joiner: { run: async () => ({ logit: say([[1, 0, 2][step++]], 3) }) } }, { tokens: ['<blk>', '▁ก\u0e4d', '\u0e32'], lang: 'th' });
+  assert.equal((await thai.hear(tone(400, 1))).text, 'กำ');
+  assert.equal((await new FastConformer({ Tensor }, { run: async () => ({ logprobs: say([null, null], 2561, 2560) }) }, { tokens: names }).hear(tone(1, 1), ['en'])).text, '');
+});
+
+test('a voice is told from hiss and knocks', () => {
+  const noise = (f) => Int16Array.from({ length: 24000 }, (_, i) => f(i) * (Math.random() * 2 - 1));
+  assert.ok(voiced(noise(() => 2500)) < 0.08 && voiced(noise((i) => 9000 * Math.exp(-(i % 6000) / 150) + 30)) < 0.08 && voiced(new Int16Array(16000)) === 0);
+  const vowel = Int16Array.from({ length: 16000 }, (_, i) => [1, 2, 3, 4, 5].reduce((n, h) => n + Math.sin((2 * Math.PI * 140 * h * i) / 16000) / h, 0) * 900 + (Math.random() - 0.5) * 300);
+  assert.ok(voiced(vowel) > 0.8);
+});
+
+test('text is cut into the pieces a translation model knows, and rare characters are spelled out', async () => {
+  const list = ['</s>', '<unk>', 'a', 'b', 'c', '▁', '▁hel', 'lo', '▁hello', '你', '好', '你好'].map((p, i) => `${p}\t${[0, 0, 0, 0, 0, -5, -4, -4, -6, -7, -7, -9][i]}`);
+  const plain = new Pieces(list.join('\n'));
+  assert.deepEqual(plain.encode(' hello  你好'), [8, 5, 11]);
+  assert.deepEqual(plain.encode('好ÁÁ'), [5, 10, 1]); // unknown, once
+  const full = new Pieces([...list, ...Array.from({ length: 256 }, (_, i) => `<0x${i.toString(16).toUpperCase().padStart(2, '0')}>\t0`)].join('\n'));
+  assert.deepEqual(full.encode('Á'), [5, 12 + 0xc3, 12 + 0x81]);
+  assert.equal(full.decode(full.encode('hello Á你好😀')), 'hello Á你好😀');
+  // The decoder is fed its own last word, stops at the end mark, and is cut short when it goes round in circles.
+  const fed = [], run = (words) => new Translation({ Tensor }, { encoder: { run: async (x) => ({ k1: new Tensor('float32', [], [x.ids.dims[1]]) }) }, decoder: { run: async (x) => { fed.push([Number(x.id.data[0]), x.on.data[0]]); return { next: new Tensor('int64', [BigInt(words[fed.length - 1] ?? words.at(-1))], [1, 1]), n1: new Tensor('float32', new Float32Array(4), [1, 1, 4]) }; } } }, { source: plain, target: plain, width: 4, layers: 1 });
+  assert.equal(await run([8, 11, 0]).run('hello'), 'hello你好');
+  assert.deepEqual(fed, [[0, 0], [8, 1], [11, 1]]);
+  fed.length = 0;
+  await run([8, 7]).run('hello '.repeat(60));
+  assert.ok(fed.length < 20);
+  assert.equal(await run([8]).run('  '), '');
+});
+
+test('sentences and punctuation', () => {
+  assert.deepEqual(sentences('Hello. I live at No. 5 Main St. in Dr. Lee’s house! It is 3.5 km. ok'), ['Hello.', 'I live at No. 5 Main St. in Dr. Lee’s house!', 'It is 3.5 km. ok']);
+  assert.deepEqual(sentences('你好。再见。How are you?'), ['你好。', '再见。', 'How are you?']);
+  assert.deepEqual(sentences('Bonjour ! Ça va ?'), ['Bonjour !', 'Ça va ?']);
+  assert.deepEqual([sentences(''), sentences('สวัสดี')], [[], ['สวัสดี']]);
+  assert.equal(neat('当你打电话时,价格是3.5元, 好吗?', 'zh'), '当你打电话时，价格是3.5元，好吗？');
+  assert.equal(neat('はい, そうです.', 'ja'), 'はい、そうです。');
+  assert.equal(neat('Yes, 3.5 km.', 'en'), 'Yes, 3.5 km.');
+});
+
+test('Cantonese is put into words a Mandarin model knows, and written Chinese is left alone', () => {
+  for (const [yue, zh] of [['我唞唔到气。', '我喘不过气。'], ['我对花生敏感。', '我对花生过敏。'], ['洗手间喺边度？', '洗手间在哪里？'], ['唔该俾杯水我。', '请给我杯水。'], ['呢个几多钱？', '这个多少钱？'], ['我唔见咗部手机。', '我丢了手机。'], ['佢食咗饭未呀？', '他吃了饭了吗？']]) assert.equal(toMandarin(yue), zh);
+  for (const same of ['此报告开头先请求美国进行公开辩论并形成共识。', '太阳不会升到地平线以上。']) assert.equal(toMandarin(same), same);
+  const han = new Han('to\t头頭发發里裏\nwords\t头发=頭髮\nback\t頭头髮发裏里嗰𠮶');
+  assert.deepEqual([han.full('头发里发'), han.simple('頭髮裏嗰')], ['頭髮裏發', '头发里嗰']);
+  assert.deepEqual([knownPhrase('not spicy please', 'en', 'ko'), knownPhrase('救命呀', 'yue', 'th'), knownPhrase('hello there', 'en', 'th')], ['안 맵게 해 주세요.', 'ช่วยด้วย!', null]);
+});
+
+test('which files each language needs, and who listens', async () => {
+  const who = (langs) => listenersFor(langs).map((l) => `${l.pack}:${l.langs.join()}`).join(' ');
+  assert.equal(who(['en', 'zh']), 'sense:zh,en');
+  assert.equal(who(['en', 'th']), 'nemo:en hear-th:th');
+  assert.equal(who(['en', 'zh', 'fr']), 'sense:zh nemo:en,fr');
+  assert.equal(who(['zh', 'th']), 'sense:zh hear-th:th');
+  assert.deepEqual(packsFor(['en', 'yue', 'id']), ['engine', 'sense', 'hear-id', 'zh', 'id', 'han']);
+  assert.deepEqual(packsFor([]), []);
+  for (const lang of ORDER) for (const pack of packsFor(['en', lang])) assert.ok(PACKS[pack], pack);
+  const all = partsOf(Object.keys(PACKS));
+  assert.ok(all.every(([hash, get, keep]) => /^[0-9a-f]{64}$/.test(hash) && get > 0 && get < 50e6 && keep <= 32 * 1024 * 1024));
+  assert.equal(new Set(all.map((p) => p[0])).size, all.length);
+  // How sure each was, measured on real recordings. The second is only asked when the first has its doubts.
+  const say = (scores) => { const asked = []; return [asked, async ({ pack }) => { asked.push(pack); return { text: pack, lang: pack, score: scores[pack] }; }]; };
+  let [asked, hear] = say({ nemo: -0.08, 'hear-th': -0.26 });
+  assert.equal((await choose(listenersFor(['en', 'th']), hear)).text, 'nemo');
+  assert.deepEqual(asked, ['nemo']);
+  [asked, hear] = say({ nemo: -0.21, 'hear-th': -0.26 });
+  assert.equal((await choose(listenersFor(['en', 'th']), hear)).text, 'nemo');
+  [asked, hear] = say({ nemo: -0.68, 'hear-th': -0.16 });
+  const thai = await choose(listenersFor(['en', 'th']), hear);
+  assert.ok(thai.text === 'hear-th' && thai.sure > 0.8);
+  [asked, hear] = say({ nemo: -0.9, 'hear-th': -0.5 });
+  assert.ok((await choose(listenersFor(['en', 'th']), hear)).sure < 0.1, 'neither: another language, or noise');
 });
 
 test('installed copies will notice this version', () => {

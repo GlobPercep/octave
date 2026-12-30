@@ -4,7 +4,7 @@ const SETTINGS = 'octave.settings';
 export const loadSettings = () => {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(SETTINGS)) || {}; } catch { /* first run, or storage is off */ }
-  return { key: '', targets: null, size: 1, early: true, pair: null, phrase: null, words: [], best: true, aloud: false, flip: true, talks: 0, ...saved };
+  return { key: '', targets: null, size: 1, early: true, pair: null, phrase: null, words: [], best: true, aloud: false, flip: true, talks: 0, offline: [], wanted: null, heavy: 0, ...saved };
 };
 export const saveSettings = (s) => { try { localStorage.setItem(SETTINGS, JSON.stringify(s)); } catch { /* private browsing */ } };
 

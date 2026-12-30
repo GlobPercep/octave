@@ -51,13 +51,20 @@ export class Keeper {
     this.onStart?.();
   }
 
-  #finish(length = this.line.length) {
-    const pieces = this.line.slice(0, length).map((p) => new Int16Array(p.buffer));
+  #finish(length) {
+    const samples = this.sofar(length);
     this.line = null;
+    this.onClip?.(samples);
+  }
+
+  /** What has been said of this line until now. */
+  sofar(length = this.line?.length) {
+    if (!this.line) return null;
+    const pieces = this.line.slice(0, length).map((p) => new Int16Array(p.buffer));
     const samples = new Int16Array(pieces.reduce((n, p) => n + p.length, 0));
     let at = 0;
     for (const p of pieces) { samples.set(p, at); at += p.length; }
-    this.onClip?.(samples);
+    return samples;
   }
 
   flush() { if (this.line) this.#finish(); }

@@ -5,7 +5,9 @@ import { execSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '../tools/serve.mjs';
@@ -23,7 +25,7 @@ after(async () => { await browser?.close(); site?.server.close(); });
 
 const SAY = { zh: '普通话译文', yue: '廣東話譯文', en: 'English translation', fr: 'Traduction française', es: 'Traducción', id: 'Terjemahan', ko: '번역문', ja: '翻訳文', th: 'คำแปล' };
 
-async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, settings, permissions = ['microphone'], translate, review, recap, setup, scribe } = {}) {
+async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, settings, permissions = ['microphone'], translate, review, recap, setup, scribe, at } = {}) {
   const context = await browser.newContext({ viewport: size, permissions, locale: 'en-US' });
   context.setDefaultTimeout(12000);
   const page = await context.newPage();
@@ -66,12 +68,26 @@ async function open({ key = 'good-key-1234', size = { width: 390, height: 844 },
     const lines = Array.from({ length: count }, (_, i) => ({ n: i + 1, from: 'en', ...Object.fromEntries(fields.map((f) => [f, SAY[f]])) }));
     return reply({ lines });
   });
-  await page.goto(site.url);
+  await page.goto(at || site.url);
   const heard = async (n = 0) => { const end = Date.now() + 8000; while (!(google.sockets[n]?.audio > 3)) { if (Date.now() > end) throw new Error('No sound reached the service'); await page.waitForTimeout(40); } return google.sockets[n]; };
   const done = async () => { assert.deepEqual(google.errors, []); await context.close(); };
   return { page, google, heard, done, context };
 }
 const text = (page, sel) => page.locator(sel).allInnerTexts();
+
+// A microphone that speaks when told to.
+const voice = (page) => page.addInitScript(() => {
+  navigator.mediaDevices.getUserMedia = async () => {
+    const ctx = new AudioContext();
+    const out = ctx.createMediaStreamDestination();
+    const [tone, loud, hiss, soft] = [ctx.createOscillator(), ctx.createGain(), ctx.createOscillator(), ctx.createGain()];
+    loud.gain.value = 0; soft.gain.value = 0.0008; hiss.frequency.value = 900;
+    tone.connect(loud).connect(out); hiss.connect(soft).connect(out); tone.start(); hiss.start();
+    window.talk = async (ms) => { loud.gain.value = 0.3; await new Promise((r) => setTimeout(r, ms)); loud.gain.value = 0; await new Promise((r) => setTimeout(r, 1500)); };
+    return out.stream;
+  };
+});
+const clipsLeft = (page) => page.evaluate(() => new Promise((r) => { const o = indexedDB.open('octave'); o.onsuccess = () => { const c = o.result.transaction('clips').objectStore('clips').count(); c.onsuccess = () => { o.result.close(); r(c.result); }; }; }));
 
 describe('the app', { concurrency: 4 }, () => {
 
@@ -116,7 +132,7 @@ test('a conversation: two languages, a sentence cut by a breath, a new language,
   assert.deepEqual(await text(page, '.said .badge'), ['普', 'EN']);
 
   await page.click('#openLangs');
-  await page.click('.chip[data-id=ko]');
+  await page.click('#langs .chip[data-id=ko]');
   await page.click('#langs .shut');
   await page.waitForFunction((t) => [...document.querySelectorAll('.into .text')].filter((x) => x.textContent === t).length === 2, SAY.ko);
   await page.waitForFunction(() => !document.querySelector('.wait'));
@@ -354,19 +370,6 @@ test('afterwards: a summary, a name for the conversation, and carrying on', asyn
   await done();
 });
 
-// A microphone that speaks when told to.
-const voice = (page) => page.addInitScript(() => {
-  navigator.mediaDevices.getUserMedia = async () => {
-    const ctx = new AudioContext();
-    const out = ctx.createMediaStreamDestination();
-    const [tone, loud, hiss, soft] = [ctx.createOscillator(), ctx.createGain(), ctx.createOscillator(), ctx.createGain()];
-    loud.gain.value = 0; soft.gain.value = 0.0008; hiss.frequency.value = 900;
-    tone.connect(loud).connect(out); hiss.connect(soft).connect(out); tone.start(); hiss.start();
-    window.talk = async (ms) => { loud.gain.value = 0.3; await new Promise((r) => setTimeout(r, ms)); loud.gain.value = 0; await new Promise((r) => setTimeout(r, 1500)); };
-    return out.stream;
-  };
-});
-const clipsLeft = (page) => page.evaluate(() => new Promise((r) => { const o = indexedDB.open('octave'); o.onsuccess = () => { const c = o.result.transaction('clips').objectStore('clips').count(); c.onsuccess = () => { o.result.close(); r(c.result); }; }; }));
 
 test('without internet: phrases work, a conversation is kept, and it is written down later', async () => {
   const { page, google, done } = await open({ targets: ['en', 'th'] });
@@ -475,6 +478,230 @@ test('a silent or stopped microphone is started again by itself', async () => {
   await done();
 });
 
+});
+
+/* ---------- languages kept on the device ---------- */
+
+describe('on the device', { concurrency: 3 }, () => {
+  // The real engine and its files are far too big for a test. These stand in for them.
+  const files = new Map();
+  let small;
+  before(async () => {
+    const root = mkdtempSync(join(tmpdir(), 'octave-'));
+    cpSync(fileURLToPath(new URL('../', import.meta.url)), root, { recursive: true, filter: (f) => !/\.git$|node_modules/.test(f) });
+    const packs = {};
+    for (const pack of ['engine', 'sense', 'nemo', 'han', 'hear-th', 'hear-id', 'zh', 'fr', 'es', 'id', 'ko', 'ja', 'th']) {
+      const raw = Buffer.from(`${pack} `.repeat(3000)), gz = gzipSync(raw), hash = createHash('sha256').update(gz).digest('hex');
+      files.set(hash, { pack, gz });
+      packs[pack] = { file: [[hash, gz.length, raw.length]] };
+    }
+    writeFileSync(join(root, 'js/packs.js'), `export const PACKS = ${JSON.stringify(packs)};`);
+    writeFileSync(join(root, 'js/engine-worker.js'), `
+      let n = 0;
+      onmessage = async ({ data: { id, job, samples, langs, text, to } }) => {
+        const mood = await (await caches.open('mood')).match('/mood').then((r) => r?.text());
+        if (mood === 'broken') return postMessage({ id, error: 'out of memory' });
+        if (mood === 'stuck' && job === 'warm') return;
+        postMessage({ id, ok: job === 'warm' ? undefined : job === 'hear' ? { text: 'Line ' + (samples.length > 100 ? ++n : 0) + ' heard here.', lang: 'en', sure: mood === 'unsure' ? 0.1 : 1 } : to + ': ' + text });
+      };`);
+    execSync(`node "${join(root, 'tools/stamp.mjs')}"`);
+    const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', webmanifest: 'application/manifest+json' };
+    const server = createServer((req, res) => {
+      const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
+      try { res.writeHead(200, { 'content-type': types[path.split('.').pop()] || 'application/octet-stream' }).end(readFileSync(join(root, path))); } catch { res.writeHead(404).end(); }
+    });
+    await new Promise((go) => server.listen(0, '127.0.0.1', go));
+    small = { url: `http://localhost:${server.address().port}/`, close: () => server.close() };
+  });
+  after(() => small?.close());
+
+  const start = async (more = {}) => {
+    const it = await open({ targets: ['en', 'th'], at: small.url, ...more });
+    await voice(it.page);
+    const asked = [];
+    it.spoil = null;
+    await it.page.route('https://raw.githubusercontent.com/**', async (route) => {
+      const hash = route.request().url().split('/').pop(), f = files.get(hash);
+      asked.push(f.pack);
+      if (it.spoil?.(f.pack, asked.length)) return it.spoil(f.pack, asked.length) === 'cut' ? route.abort() : route.fulfill({ headers: { 'access-control-allow-origin': '*' }, body: Buffer.alloc(f.gz.length, 7) });
+      return route.fulfill({ headers: { 'access-control-allow-origin': '*' }, body: f.gz });
+    });
+    await it.page.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await it.page.waitForFunction(() => navigator.serviceWorker.controller);
+    return { ...it, asked, it };
+  };
+  const mood = (page, m) => page.evaluate(async (m) => (await caches.open('mood')).put('/mood', new Response(m)), m);
+  const fetchThem = async (page) => { await page.click('#getReady'); await page.click('#getOffline:has-text("Download")'); await page.waitForSelector('#getOffline:has-text("On this device")'); await page.click('#offline .shut'); };
+  const kept = (page) => page.evaluate(async () => (await (await caches.open('offline-1')).keys()).length);
+
+  test('downloaded languages are heard and translated without internet, and read again afterwards', async () => {
+    const { page, google, asked, done } = await start();
+    await page.click('#getReady');
+    assert.deepEqual(await page.locator('#offline .chip[aria-pressed=true]').evaluateAll((l) => l.map((b) => b.dataset.id)), ['en', 'th']);
+    await page.click('#getOffline');
+    await page.waitForSelector('#getOffline:has-text("On this device")');
+    assert.deepEqual([...asked].sort(), ['engine', 'hear-th', 'nemo', 'th']);
+    await page.click('#offline .shut');
+    assert.ok(await page.isHidden('#getReady'));
+    await page.context().setOffline(true);
+    await page.reload();
+    await page.waitForSelector('#lead:text("English and Thai work on this device")');
+    assert.equal(await page.innerText('#start'), 'Start listening');
+    assert.ok(await page.isVisible('#startFace'));
+    assert.equal(await page.locator('.pick.away').count(), 7);
+    await page.click('#start');
+    await page.waitForFunction(() => window.talk && document.querySelector('#status').textContent === 'On this device');
+    await page.evaluate(() => window.talk(1200));
+    await page.waitForSelector('.into .text:has-text("th: Line")');
+    assert.match(await page.textContent('.said .text'), /^Line \d+ heard here\.$/);
+    await page.click('#end');
+    await page.waitForSelector('.later:has-text("Heard and translated on this device")');
+    assert.equal(google.heard.length + google.texts.length, 0);
+    assert.equal(await clipsLeft(page), 1);
+    await page.reload(); // closed and opened again
+    await page.waitForSelector('#lead:has-text("work on this device")');
+    await page.context().setOffline(false);
+    await page.click('#pending:text("Go over the line heard offline")');
+    await page.waitForSelector(`.into .text:text("${SAY.th}")`);
+    assert.equal(await page.textContent('.said .text'), 'Kept line 1.');
+    await page.waitForFunction(() => !document.querySelector('.later, .busy'));
+    assert.equal(await clipsLeft(page), 0);
+    await done();
+  });
+
+  test('it works without a key, and then the sound is not kept', async () => {
+    const { page, google, done } = await start({ key: '' });
+    await page.evaluate(() => { localStorage['octave.settings'] = JSON.stringify({ targets: ['en', 'zh'] }); });
+    await page.reload();
+    await fetchThem(page);
+    await page.click('#start');
+    await page.waitForFunction(() => window.talk && document.querySelector('#status').textContent === 'On this device');
+    await page.evaluate(() => window.talk(1200));
+    await page.waitForSelector('.into .text:has-text("zh: Line")');
+    await page.click('#end');
+    await page.waitForFunction(() => document.querySelector('#live').classList.contains('reading'));
+    await page.waitForTimeout(300);
+    assert.equal(await clipsLeft(page), 0);
+    assert.ok(!(await page.locator('.later').count()));
+    assert.equal(google.sockets.length + google.heard.length, 0);
+    await done();
+  });
+
+  test('when the connection drops halfway, the device takes over and hands back', async () => {
+    const { page, google, heard, done } = await start();
+    await page.reload();
+    await fetchThem(page);
+    await page.click('#start');
+    (await heard()).say('This was heard at once.', 'en-US');
+    await page.waitForSelector('.into .text:not(:empty)');
+    await page.waitForTimeout(400);
+    await page.context().setOffline(true);
+    await page.waitForFunction(() => document.querySelector('#status').textContent === 'On this device');
+    await page.evaluate(() => window.talk(1000));
+    await page.waitForSelector('.into .text:has-text("th: Line")');
+    await page.context().setOffline(false);
+    (await heard(1)).say('And this afterwards.', 'en-US');
+    await page.waitForFunction(() => document.querySelectorAll('.into:not(.wait):not(.lost)').length === 3 && ![...document.querySelectorAll('.text')].some((x) => /heard here/.test(x.textContent)));
+    assert.deepEqual(await page.locator('.said .text').allInnerTexts(), ['This was heard at once.', 'Kept line 1.', 'And this afterwards.']);
+    assert.equal(google.heard.length, 1);
+    await done();
+  });
+
+  test('a used-up allowance is no reason to stop', async () => {
+    let gone = false;
+    const { page, heard, done } = await start({ setup: (s) => (gone ? s.ws.close({ code: 1011, reason: 'You exceeded your current quota' }) : s.ws.send(JSON.stringify({ setupComplete: {} }))) });
+    await page.reload();
+    await fetchThem(page);
+    await page.click('#start');
+    const s = await heard();
+    gone = true;
+    s.ws.close({ code: 1011, reason: 'You exceeded your current quota' });
+    await page.waitForSelector('#toast:has-text("carries on with the languages on this device")', { timeout: 20000 });
+    await page.evaluate(() => window.talk(1000));
+    await page.waitForSelector('.into .text:has-text("th: Line")');
+    await done();
+  });
+
+  test('a download carries on where it stopped, and a file that is not the right one is never kept', async () => {
+    const { page, asked, it, done } = await start();
+    it.spoil = (pack) => pack === 'th' && 'cut';
+    await page.click('#getReady');
+    await page.click('#getOffline');
+    await page.waitForFunction(async () => (await (await caches.open('offline-1')).keys()).length === 3);
+    await page.click('#getOffline:has-text("Stop")');
+    await page.waitForSelector('#getOffline:has-text("Download")');
+    await page.waitForSelector('#offlineNote:has-text("left to download")');
+    await page.click('#offline .shut');
+    await page.waitForSelector('#getReady:text("Finish the offline download")');
+    asked.length = 0;
+    it.spoil = (pack, n) => n === 1 && 'swap';
+    await page.click('#getReady');
+    await page.click('#getOffline');
+    await page.waitForSelector('#getOffline:has-text("On this device")');
+    assert.deepEqual(asked, ['th', 'th'], 'only what was missing, and the wrong one once more');
+    assert.equal(await kept(page), 4);
+    // Choosing fewer languages frees the space.
+    await page.click('#offline .chip[data-id=zh]');
+    await page.click('#offline .chip[data-id=th]');
+    await page.click('#getOffline:has-text("Download")');
+    await page.waitForSelector('#getOffline:has-text("On this device")');
+    assert.equal(await kept(page), 3); // engine, sense, zh
+    await page.click('#offline .chip[data-id=zh]');
+    await page.click('#offline .chip[data-id=en]');
+    await page.click('#getOffline:has-text("Remove English and Chinese")');
+    await page.waitForFunction(async () => !(await (await caches.open('offline-1')).keys()).length);
+    await done();
+  });
+
+  test('a device that cannot run it goes back to keeping the sound', async () => {
+    const { page, done } = await start();
+    await page.reload();
+    await fetchThem(page);
+    await mood(page, 'broken');
+    await page.context().setOffline(true);
+    await page.reload();
+    await page.click('#start');
+    await page.waitForSelector('#toast:has-text("couldn’t run its own languages")');
+    await page.evaluate(() => window.talk(1000));
+    await page.waitForSelector('.said .text:has-text("of sound kept")');
+    await page.click('#end');
+    // Closed by the system while loading, twice: do not try again until asked to.
+    await mood(page, 'stuck');
+    for (let i = 0; i < 2; i++) {
+      await page.reload();
+      await page.click('#start');
+      await page.waitForFunction(() => localStorage['octave.loading']);
+      await page.evaluate(() => addEventListener('pagehide', () => { localStorage['octave.loading'] = '1'; }));
+    }
+    await page.reload();
+    await page.waitForSelector('#start:has-text("Record for later")');
+    await page.click('#openSettings');
+    assert.match(await page.textContent('#offlineState'), /couldn’t run it/);
+    await done();
+  });
+
+  test('a line that may be misheard says so, can be put right, and stays that way', async () => {
+    const { page, google, done } = await start();
+    await page.reload();
+    await fetchThem(page);
+    await mood(page, 'unsure');
+    await page.context().setOffline(true);
+    await page.click('#start');
+    await page.waitForFunction(() => window.talk);
+    await page.evaluate(() => window.talk(1000));
+    await page.waitForSelector('.remark.warn:has-text("may be misheard")');
+    await page.click('#toggle');
+    await page.click('.said .text');
+    await page.fill('#fixText', 'Where is the station?');
+    await page.click('#saveFix');
+    await page.waitForSelector('.into .text:has-text("สถานี")'); // one of the phrases, word for word
+    assert.equal(await clipsLeft(page), 0);
+    await page.context().setOffline(false);
+    await page.waitForTimeout(500);
+    assert.equal(await page.textContent('.said .text'), 'Where is the station?');
+    assert.equal(google.heard.length, 0);
+    await done();
+  });
 });
 
 /* ---------- updating an installed copy ---------- */

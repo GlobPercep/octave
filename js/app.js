@@ -8,10 +8,11 @@ import { recap } from './recap.js';
 import { PickerStrings, OctaveWave } from './strings.js';
 import { DemoTranscriber } from './demo.js';
 import { Keeper, hear } from './clips.js';
-import { PHRASES, findPhrases } from './phrases.js';
+import { PHRASES, findPhrases, knownPhrase } from './phrases.js';
+import { Local, possible, complete, sizeOf, download, tidy, vanished } from './offline.js';
 import { loadSettings, saveSettings, saveTalk, getTalk, deleteTalk, listTalks, saveClip, getClip, deleteClip } from './store.js';
 
-const VERSION = '2.1';
+const VERSION = '2.2';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -84,16 +85,23 @@ const seam = new OctaveWave($('.seam canvas'));
 document.fonts?.ready.then(() => pickerStrings.measure());
 
 let noNet = navigator.onLine === false;
+let spent = false; // Google's allowance is used up
+let broken = false; // the engine does not run here
+/** Languages that work on this device, without anyone's help. */
+const ready = () => (settings.heavy < 2 && !broken ? settings.offline : []);
+/** Without Google, for whatever reason. */
+const alone = () => noNet || spent || !settings.key;
 
 function drawTargets() {
   const on = new Set(settings.targets);
-  for (const b of $$('.pick, .chip')) b.setAttribute('aria-pressed', on.has(b.dataset.id));
+  for (const b of $$('.pick, #langs .chip')) b.setAttribute('aria-pressed', on.has(b.dataset.id));
   for (const b of $$('.bloom i')) b.classList.toggle('on', on.has(b.dataset.id));
   for (const f of [pickerStrings, wave, seam]) f.on = on;
   $('#start').disabled = !on.size;
-  $('#start span').textContent = !on.size ? 'Choose a language' : noNet ? 'Record for later' : 'Start listening';
+  $('#start span').textContent = !on.size ? 'Choose a language' : noNet && !ready().length ? 'Record for later' : 'Start listening';
   $('#startFace').disabled = !on.size;
   $('#demo').hidden = settings.talks > 0; // it stays in Settings
+  for (const b of $$('.pick')) b.classList.toggle('away', noNet && ready().length > 0 && !ready().includes(b.dataset.id));
   $('#openLangs').innerHTML = settings.targets.slice(0, 4).map((id) => `<i style="--hue:${BY_ID[id].hue}"></i>`).join('') + icon('plus');
   $('#openLangs').setAttribute('aria-label', `Translating into ${settings.targets.map((id) => BY_ID[id].english).join(', ')}. Change`);
 }
@@ -150,8 +158,8 @@ function newTalk(demo = false) {
 }
 
 // wrote: the line before a misheard word was put right. odd: it may be misheard. caution: the numbers do not match. checked: read twice.
-// clip: the line is still sound, waiting for a connection.
-const newEntry = (e) => ({ clip: null, gone: false, lang: null, sure: false, done: '', live: '', heard: 0, rev: 0, finalRev: 0, shown: 0, t: {}, lost: false, draftAt: 0, draftOf: 0, wrote: '', fix: '', odd: false, caution: false, checked: false, ...e });
+// clip: the line is still sound, waiting for a connection. here: it was written down on this device, and before is what came before that.
+const newEntry = (e) => ({ clip: null, here: false, before: '', gone: false, lang: null, sure: false, done: '', live: '', heard: 0, rev: 0, finalRev: 0, shown: 0, t: {}, lost: false, draftAt: 0, draftOf: 0, wrote: '', fix: '', odd: false, caution: false, checked: false, ...e });
 
 function entryFor(uid, text, code) {
   const known = byUid.get(uid);
@@ -201,7 +209,9 @@ const missing = (e) => talk.targets.filter((id) => !(e.sure && id === e.lang) &&
 
 /** Translate a finished line into every chosen language it does not have yet. */
 function request(e) {
-  if (!translator || !e.done || e.live || e.clip) return;
+  if (!e.done || e.live || (e.clip && !e.here)) return;
+  if ((e.here || alone()) && ready().length) return translateHere(e);
+  if (!translator || e.clip) return;
   const targets = missing(e);
   if (targets.length) translator.submit({ id: e.id, rev: e.finalRev, text: e.done, from: e.sure ? e.lang : null, targets, context: context(e), final: true });
 }
@@ -299,7 +309,7 @@ function startEngine() {
   translator = new Translator({
     gemini, words,
     onResult: (result) => onResult(owner, result),
-    onFail: (id, rev) => { const e = talk === owner && talk.entries[id]; if (e && rev === e.finalRev) { e.lost = true; draw(e); } },
+    onFail: (id, rev) => { const e = talk === owner && talk.entries[id]; if (e && rev === e.finalRev) { if (alone() && ready().length) return request(e); e.lost = true; draw(e); } },
     onError: (kind) => { if (talk === owner) problem(kind); },
   });
   reviewer = new Reviewer({
@@ -339,23 +349,24 @@ function draw(e) {
   if (!e.el) {
     e.el = make('article', 'turn', `<div class="lineup said"><span class="badge"></span><p class="text"><span></span><span class="live"></span></p><span class="meta"><time title="${clock(e.at)}">${shortClock(e.at)}</time><i class="tick" title="Read twice" hidden>${icon('check')}</i></span><p class="remark" hidden></p></div><div class="outs"></div>`);
     e.outs = {};
-    tappable($('.said .text', e.el), () => { if (e.clip) playClip(e); else if (e.done && !e.live && !talk.demo) openFix(e); }, 'Fix the words');
+    tappable($('.said .text', e.el), () => { if (e.clip && !e.here) playClip(e); else if (e.done && !e.live && !talk.demo) openFix(e); }, 'Fix the words');
     $('#talk').append(e.el);
   }
   const said = $('.said', e.el);
   const lang = BY_ID[e.lang];
   tint(said, e.lang);
-  $('.badge', said).textContent = e.clip && !e.done ? '●' : lang?.badge || (e.lang ? e.lang.slice(0, 3).toUpperCase() : '···');
+  const sound = e.clip && !e.done && !e.live;
+  $('.badge', said).textContent = sound ? '●' : lang?.badge || (e.lang ? e.lang.slice(0, 3).toUpperCase() : '···');
   $('.badge', said).title = lang?.english || (e.lang ? otherName(e.lang) : 'Unknown language');
   const text = $('.text', said);
   text.lang = lang?.tag || e.lang || '';
-  text.classList.toggle('kept', !!e.clip && !e.done);
-  text.children[0].textContent = e.done || (e.clip ? e.clip.secs ? `${e.clip.secs} s of sound kept` : 'Keeping the sound…' : '');
+  text.classList.toggle('kept', !!sound);
+  text.children[0].textContent = e.done || (!sound ? '' : e.busy ? 'Writing it down…' : e.clip.secs ? `${e.clip.secs} s of sound kept` : ready().length ? 'Listening…' : 'Keeping the sound…');
   text.children[1].textContent = e.live ? joinText(e.done, e.live).slice(e.done.length) : '';
 
   $('.tick', said).hidden = !e.checked || e.odd || e.caution;
   const note = $('.remark', said);
-  note.textContent = e.live ? '' : e.odd && (e.checked || !reviewer) ? 'This may be misheard. Tap the words to fix them.' : e.caution ? 'Check the numbers in this line.' : e.fix ? `Corrected from “${e.fix}”` : '';
+  note.textContent = e.live ? '' : e.odd && (e.checked || e.here || !reviewer) ? 'This may be misheard. Tap the words to fix them.' : e.caution ? 'Check the numbers in this line.' : e.fix ? `Corrected from “${e.fix}”` : '';
   note.hidden = !note.textContent;
   note.classList.toggle('warn', e.odd || e.caution);
 
@@ -374,7 +385,8 @@ function draw(e) {
     if (box.children[i] !== line) box.insertBefore(line, box.children[i] || null);
     const got = e.t[id];
     const body = $('.text', line);
-    const state = got ? 'text' : e.lost ? 'lost' : phase === 'ended' && !translator ? 'none' : 'wait';
+    const never = e.here && !(ready().includes(id) && ready().includes(e.lang)); // not a language this device has
+    const state = got ? 'text' : e.lost ? 'lost' : never || (phase === 'ended' && !translator && !e.here) ? 'none' : 'wait';
     line.hidden = state === 'none' || (state === 'wait' && !e.done);
     line.classList.toggle('early', !!got && (got.early || got.rev !== e.finalRev || !!e.live));
     line.classList.toggle('wait', state === 'wait');
@@ -387,7 +399,7 @@ function draw(e) {
       if (state === 'wait') body.innerHTML = '<i></i><i></i><i></i>';
       if (state === 'lost') {
         body.innerHTML = 'Not translated. <button>Try again</button>';
-        $('button', body).addEventListener('click', (ev) => { ev.stopPropagation(); e.lost = false; if (!translator) startEngine(); draw(e); request(e); });
+        $('button', body).addEventListener('click', (ev) => { ev.stopPropagation(); e.lost = false; if (!translator && settings.key) startEngine(); draw(e); request(e); });
       }
     }
     line.dataset.state = state;
@@ -509,9 +521,11 @@ $('#saveFix').addEventListener('click', () => {
   const text = $('#fixText').value.replace(/\s+/g, ' ').trim();
   $('#fix').close();
   if (!text || !talk?.entries.includes(e) || (text === e.done && $('#fixLang').value === e.lang)) return;
-  if (!settings.key) return openSetup();
-  Object.assign(e, { done: text, lang: $('#fixLang').value, sure: true, wrote: '', fix: '', odd: false, caution: false, checked: false, lost: false, finalRev: ++e.rev });
-  if (!translator) startEngine();
+  if (!settings.key && !ready().length) return openSetup();
+  // What someone put right by hand is not read again.
+  if (e.clip) deleteClip(e.clip.key).catch(() => {});
+  Object.assign(e, { clip: null, here: false, done: text, lang: $('#fixLang').value, sure: true, wrote: '', fix: '', odd: false, caution: false, checked: false, lost: false, finalRev: ++e.rev });
+  if (!translator && settings.key) startEngine();
   draw(e);
   drawFace();
   request(e);
@@ -528,10 +542,10 @@ function setPhase(next) {
   views.live.classList.toggle('reading', next === 'ended');
   $('#back').hidden = next !== 'ended';
   $('#status').textContent = next === 'ended' ? new Date(talk.at).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + clock(talk.at)
-    : talk?.demo ? 'Demo' : noNet && on ? 'No internet' : LABEL[next] || '';
+    : talk?.demo ? 'Demo' : alone() && on ? !ready().length ? 'No internet' : warming ? 'Getting ready…' : 'On this device' : LABEL[next] || '';
   for (const b of $$('.play')) { b.innerHTML = icon(on ? 'pause' : 'mic'); b.setAttribute('aria-label', on ? 'Pause' : 'Keep listening'); }
   if (talk && !talk.entries.length) {
-    $('#hush').textContent = noNet && on ? 'Go ahead, speak. Octave keeps the sound on this device, then writes it down and translates it when you’re back online.' : next === 'live' ? 'Go ahead, speak. Your words and their translations appear here.' : next === 'connecting' ? 'Getting ready. You can already speak.' : '';
+    $('#hush').textContent = talk.demo ? '' : alone() && on && ready().length ? 'Go ahead, speak. Octave listens and translates on this device, without internet.' : noNet && on ? 'Go ahead, speak. Octave keeps the sound on this device, then writes it down and translates it when you’re back online.' : next === 'live' ? 'Go ahead, speak. Your words and their translations appear here.' : next === 'connecting' ? 'Getting ready. You can already speak.' : '';
   }
   $('#latest').hidden = true;
   on && !talk.demo ? stayAwake() : sleepAgain();
@@ -546,6 +560,12 @@ const PROBLEM = {
 };
 function problem(kind) {
   if (kind === 'network' && phase !== 'ended' && phase !== 'paused') return setNet(false);
+  if (kind === 'quota' && ready().length && ['connecting', 'live', 'reconnecting'].includes(phase)) {
+    if (spent) return;
+    spent = true;
+    keepSound();
+    return toast('Google’s allowance is used up for now. Octave carries on with the languages on this device.', 7000);
+  }
   if (phase !== 'ended') pause();
   if (kind === 'key') { if (!views.face.hidden) show('live'); openSetup(PROBLEM.key); } else toast(PROBLEM[kind] || PROBLEM.network, 8000);
 }
@@ -561,7 +581,7 @@ function micProblem(error) {
 let slowNet;
 function connect() {
   clearTimeout(slowNet);
-  if (noNet) return keepSound();
+  if (alone()) return keepSound();
   const mine = ear = new Transcriber({
     key: settings.key, words: settings.words, onInterim, onFinal,
     onState: (s) => {
@@ -608,7 +628,7 @@ function pause() {
 function toggle() {
   if (phase !== 'paused') return pause();
   if (talk.demo) { setPhase('live'); return ear.start(); }
-  if (!settings.key && !noNet) return openSetup();
+  if (!settings.key && !noNet && !ready().length) return openSetup();
   listen();
 }
 
@@ -665,7 +685,7 @@ async function end() {
 async function finish(was) {
   const here = () => talk === was && phase === 'ended';
   if (waiting(was).length) {
-    if (noNet || !settings.key) return drawKept();
+    if (noNet || !settings.key) { drawKept(); return hearKept(was); }
     drawRecap('Writing down what was kept…');
     if (!(await catchUp(was)) || !here()) return here() && drawKept();
     drawRecap();
@@ -711,7 +731,7 @@ function drawRecap(busy = '') {
   box.append(card);
 }
 $('#carryOn').addEventListener('click', () => {
-  if (!settings.key && !noNet) return openSetup();
+  if (!settings.key && !noNet && !ready().length) return openSetup();
   $('#recap').replaceChildren();
   talk.recap = null;
   settings.targets = talk.targets;
@@ -730,6 +750,8 @@ function goHome() {
   ear = null;
   talk = null;
   phase = 'idle';
+  clearTimeout(restLater);
+  restLater = setTimeout(() => { if (phase === 'idle') { local?.close(); local = null; } }, 45_000); // it takes a lot of memory
   sleepAgain();
   show('home');
   drawTargets();
@@ -740,7 +762,8 @@ function goHome() {
 let wantsFace = false;
 function begin(face = wantsFace) {
   wantsFace = face;
-  if (!settings.key && !noNet) return openSetup();
+  if (!settings.key && !noNet && !ready().length) return openSetup();
+  spent = false;
   newTalk();
   show('live');
   listen();
@@ -782,7 +805,7 @@ function setNet(on) {
   drawTargets();
   if (!talk || talk.demo) return;
   if (['connecting', 'live', 'reconnecting'].includes(phase)) {
-    if (noNet) { keepSound(); toast('No internet. Keep talking: Octave keeps the sound and translates it later.', 6000); } else if (settings.key) {
+    if (noNet) { keepSound(); toast(ready().length ? 'No internet. Octave carries on with the languages on this device.' : 'No internet. Keep talking: Octave keeps the sound and translates it later.', 6000); } else if (settings.key) {
       ear?.stop?.();
       ear = null;
       connect();
@@ -797,6 +820,7 @@ function setNet(on) {
 /** Take over from the recogniser, with the sound that it had not heard yet. */
 function keepSound() {
   clearTimeout(slowNet);
+  if (ear instanceof Keeper && ear.running) return setPhase('live');
   const owner = talk;
   const { sound = [], id } = ear?.leave?.() || {};
   let line = byUid.get(id) || null;
@@ -812,11 +836,14 @@ function keepSound() {
       line = null;
       e.clip.secs = seconds(samples);
       e.live = '';
+      e.busy = ready().length > 0;
       if (talk === owner) { draw(e); drawFace(); }
       e.saving = saveClip(e.clip.key, samples).then(() => { if (talk === owner) return keep(true); }, () => { e.sound = samples; toast('This device has no room to keep the sound.', 6000); });
+      if (e.busy) writeHere(owner, e, samples);
     },
   });
   mine.start();
+  if (ready().length) { getReady(); peek(mine, () => line); }
   for (const b of sound) mine.push(b, loudness(new Int16Array(b)));
   setPhase('live');
 }
@@ -836,7 +863,8 @@ function catchUp(owner) {
       const found = await hear(gemini, clips, settings.words);
       if (talk !== owner) return false;
       const keys = some.map((e) => e.clip.key);
-      some.forEach((e, i) => writeDown(e, found[i]));
+      // Someone may have put a line right by hand in the meantime.
+      some.forEach((e, i) => { if (e.clip) writeDown(e, found[i]); });
       await keep(true);
       await Promise.all(keys.map((k) => deleteClip(k).catch(() => {})));
     }
@@ -853,6 +881,11 @@ function catchUp(owner) {
 function writeDown(e, { text, code }) {
   e.clip = e.sound = null;
   e.live = '';
+  if (e.here) {
+    e.here = false;
+    if (!text) return draw(e);
+    Object.assign(e, { done: e.before, before: '', odd: false, caution: false });
+  }
   if (!text && !e.done) { e.gone = true; e.el?.remove(); return; }
   const { lang, sure } = detect(code, text);
   if (!e.done || sure) Object.assign(e, { lang, sure });
@@ -879,24 +912,254 @@ async function playClip(e) {
 }
 
 function drawKept() {
-  const n = waiting(talk).length;
+  const all = waiting(talk), n = all.filter((e) => !e.here).length;
   const box = $('#recap');
-  box.replaceChildren(make('p', 'later', `${n === 1 ? 'One line is' : `${n} lines are`} kept on this device as sound. ${noNet ? 'Open this conversation when you have internet' : settings.key ? 'Octave will try again in a moment' : 'Connect your Google key'} and Octave writes ${n === 1 ? 'it' : 'them'} down and translates ${n === 1 ? 'it' : 'them'}. Tap a line to hear it.`));
+  if (!all.length) return box.replaceChildren();
+  const when = noNet ? 'Open this conversation when you have internet' : settings.key ? 'Octave will try again in a moment' : 'Connect your Google key';
+  box.replaceChildren(make('p', 'later', n ? `${n === 1 ? 'One line is' : `${n} lines are`} kept on this device as sound. ${when} and Octave writes ${n === 1 ? 'it' : 'them'} down and translates ${n === 1 ? 'it' : 'them'}. Tap a line to hear it.`
+    : `Heard and translated on this device. ${when} and Octave goes over it again to correct mistakes.`));
 }
 
 async function drawNet() {
-  $('#lead').textContent = noNet ? 'No internet. Phrases work now, and what you record is translated when you’re back online.' : 'Speak any of these nine. Octave hears which one it is.';
+  const here = ready();
+  const names = here.length > 4 ? `${here.length} languages` : new Intl.ListFormat('en').format(here.map((l) => BY_ID[l].english));
+  $('#lead').textContent = noNet && here.length ? `No internet. ${names} work on this device.` : noNet ? 'No internet. Phrases work now, and what you record is translated when you’re back online.' : 'Speak any of these nine. Octave hears which one it is.';
   views.home.classList.toggle('offline', noNet);
-  $('#startFace').hidden = noNet;
-  $('#openFace').style.visibility = noNet ? 'hidden' : '';
-  $('#offPhrases').hidden = !noNet;
+  $('#startFace').hidden = noNet && here.length < 2;
+  $('#openFace').style.visibility = noNet && here.length < 2 ? 'hidden' : '';
+  $('#getReady').hidden = noNet || !possible() || !!settings.offline.length;
+  $('#getReady').textContent = settings.wanted ? 'Finish the offline download' : 'Use it without internet';
+  $('#offPhrases').hidden = !noNet || here.length > 1; // there is a button for them at the top as well
   const b = $('#pending');
   const left = noNet ? [] : (await listTalks().catch(() => [])).filter((t) => t.entries.some((e) => e.clip));
   b.hidden = noNet || !left.length;
   if (b.hidden) return;
-  const n = left[0].entries.filter((e) => e.clip).length;
-  b.textContent = `Translate the ${n === 1 ? 'line' : `${n} lines`} kept offline`;
+  const n = left[0].entries.filter((e) => e.clip).length, all = n === 1 ? 'line' : `${n} lines`;
+  b.textContent = left[0].entries.some((e) => e.clip && !e.here) ? `Translate the ${all} kept offline` : `Go over the ${all} heard offline`;
   b.onclick = () => read(left[0].id);
+}
+
+/* ---------- hearing and translating on this device ---------- */
+
+let local = null; // the engine, while it is needed
+let warming = false;
+let restLater;
+let pace = 220; // milliseconds it takes to hear one second of speech, measured as it goes
+const engine = () => { clearTimeout(restLater); return (local ??= new Local()); };
+
+/** Which languages to listen for: the chosen ones, or all of them when that leaves only one. */
+function expected() {
+  const here = ready();
+  const chosen = (views.face.hidden ? talk.targets : settings.pair).filter((l) => here.includes(l));
+  return chosen.length > 1 ? chosen : here;
+}
+
+async function getReady() {
+  if (warming) return;
+  warming = true;
+  const mine = engine();
+  try {
+    await mine.warm(expected(), talk.targets.filter((l) => ready().includes(l)));
+    if (settings.heavy) { settings.heavy = 0; save(); }
+  } catch (error) { if (mine === local) giveUp(error); }
+  warming = false;
+  if (talk && !talk.demo && phase === 'live') setPhase('live');
+}
+
+/** The engine does not run. Go back to keeping the sound for later. */
+function giveUp(error) {
+  local?.close();
+  local = null;
+  if (broken) return;
+  const missing = /^Missing/.test(error.message);
+  if (missing) { settings.wanted = settings.offline; settings.offline = []; save(); } else broken = true;
+  toast(missing ? 'The downloaded languages are no longer on this device. Download them again in Settings.' : 'This device couldn’t run its own languages. Octave keeps the sound and translates it later.', 7000);
+  talk?.entries.forEach((e) => { e.busy = false; draw(e); });
+  drawNet();
+}
+
+async function writeHere(owner, e, samples) {
+  const at = Date.now();
+  let heard;
+  try { heard = await engine().hear(samples, expected(), ready()); } catch (error) { e.busy = false; if (error.message !== 'Closed') giveUp(error); if (talk === owner) draw(e); return; }
+  if (samples.length > 24_000 && !warming) pace = pace * 0.6 + 0.4 * (Date.now() - at) / (samples.length / 16000);
+  e.busy = false;
+  if (talk !== owner || !e.clip || e.here) return;
+  if (!heard?.text) {
+    // Nobody spoke, as far as this device can tell. Google has the last word, if there is a key.
+    if (settings.key || e.done) return draw(e);
+    e.gone = true;
+    e.el?.remove();
+    deleteClip(e.clip.key).catch(() => {});
+    return;
+  }
+  Object.assign(e, { here: true, before: e.done, live: '', lang: e.done ? e.lang : heard.lang, sure: true, lost: false, checked: false, odd: heard.sure < 0.4 });
+  e.done = joinText(e.before, heard.text);
+  e.finalRev = ++e.rev;
+  draw(e);
+  followSpeaker(e);
+  drawFace();
+  await translateHere(e);
+  if (talk !== owner) return;
+  // Without a key nobody will read it again, so the sound can go.
+  if (!settings.key && e.clip) { const { key } = e.clip; Promise.resolve(e.saving).then(() => deleteClip(key)).catch(() => {}); e.clip = null; keep(true); }
+  if (phase === 'ended') drawKept();
+}
+
+async function translateHere(e) {
+  const owner = talk, rev = e.finalRev, here = ready();
+  const now = () => talk === owner && e.finalRev === rev;
+  if (here.includes(e.lang)) {
+    for (const id of missing(e).filter((l) => here.includes(l))) {
+      let text = knownPhrase(e.done, e.lang, id);
+      try { text ||= await engine().translate(e.done, e.lang, id); } catch (error) { if (error.message !== 'Closed') giveUp(error); return; }
+      if (!now()) return;
+      if (text) e.t[id] = { text, rev };
+      draw(e);
+      drawFace();
+    }
+  }
+  if (!now()) return;
+  e.caution = !!trouble(e);
+  draw(e);
+  keep();
+  aloud(e);
+}
+
+/** Show the words while someone is still talking, as far as this device can keep up. */
+function peek(mine, line) {
+  let rest = 0;
+  const timer = setInterval(async () => {
+    if (ear !== mine || !mine.running) return clearInterval(timer);
+    const e = line(), samples = mine.sofar();
+    if (!e || !samples || warming || local?.busy || Date.now() < rest || !ready().length) return;
+    const secs = samples.length / 16000;
+    if (secs < 1.2 || secs * pace > 1100) return;
+    const at = Date.now();
+    const heard = await engine().hear(samples, expected()).catch(() => null);
+    rest = Date.now() + (Date.now() - at) * 1.5;
+    if (line() !== e || ear !== mine || !heard?.text || heard.sure < 0.3) return;
+    e.live = heard.text;
+    if (!e.done) e.lang = heard.lang;
+    draw(e);
+    drawFace();
+  }, 350);
+}
+
+/** Lines that were kept as sound before this device had the languages. */
+async function hearKept(owner) {
+  if (!ready().length) return;
+  for (const e of waiting(owner).filter((x) => !x.here && !x.busy)) {
+    const samples = await getClip(e.clip.key).catch(() => null);
+    if (talk !== owner || !e.clip) return;
+    if (!samples) continue;
+    e.busy = true;
+    draw(e);
+    await writeHere(owner, e, samples);
+    if (talk !== owner) return;
+  }
+  await keep(true);
+}
+
+/* ---------- choosing what to keep on this device ---------- */
+
+let want = [];
+let fetching = null;
+const mb = (n) => `${Math.max(1, Math.round(n / 1e6))} MB`;
+const named = (list) => new Intl.ListFormat('en').format(list.map((l) => BY_ID[l].english));
+$('#offline .chips').innerHTML = LANGUAGES.map((l) => `<button class="chip" data-id="${l.id}" style="--hue:${l.hue}"><span lang="${l.tag}">${l.name}</span>${l.name === l.english ? '' : `<small>${l.english}</small>`}</button>`).join('');
+
+async function drawOffline(problem = '') {
+  const have = settings.offline;
+  for (const b of $$('#offline .chip')) { b.setAttribute('aria-pressed', want.includes(b.dataset.id)); b.disabled = !!fetching; }
+  const main = $('#getOffline'), note = $('#offlineNote'), bar = $('#offline .progress');
+  bar.hidden = !fetching;
+  $('#offlineFirst').hidden = !(isApple && !isInstalled());
+  $('#offlineProblem').textContent = problem;
+  main.disabled = false;
+  if (fetching) {
+    const part = fetching.total ? fetching.done / fetching.total : 0;
+    bar.firstElementChild.style.width = `${part * 100}%`;
+    bar.setAttribute('aria-valuenow', Math.round(part * 100));
+    note.textContent = `${Math.round(fetching.done / 1e6)} of ${mb(fetching.total)}. Keep Octave open until it is done.`;
+    $('span', main).textContent = 'Stop';
+    return;
+  }
+  const size = await sizeOf(want), gone = have.filter((l) => !want.includes(l)), added = want.filter((l) => !have.includes(l));
+  const extra = want.includes('yue') ? ' Cantonese translations come out as standard written Chinese.' : '';
+  if (want.length === 1 || (!want.length && !have.length)) { main.disabled = true; note.textContent = 'Choose two or more languages to translate between.'; $('span', main).textContent = 'Download'; }
+  else if (added.length || (want.length && size.get)) { note.textContent = `${size.get < size.all ? `${mb(size.get)} left to download` : `${mb(size.get)} to download`}, best over Wi‑Fi. Takes up ${mb(size.keep)} on this device.${extra}`; $('span', main).textContent = `Download ${mb(size.get)}`; }
+  else if (gone.length) { note.textContent = `Frees up space on this device.`; $('span', main).textContent = `Remove ${gone.length > 3 ? `${gone.length} languages` : named(gone)}`; }
+  else { main.disabled = true; note.textContent = `Ready, taking up ${mb(size.keep)}. Turn on airplane mode to try it.${extra}`; $('span', main).textContent = 'On this device'; }
+}
+
+async function getOffline() {
+  if (fetching) return fetching.stop.abort();
+  const langs = [...want];
+  let problem = '';
+  const mine = fetching = { stop: new AbortController(), done: 0, total: 0 };
+  settings.wanted = langs;
+  save();
+  drawOffline();
+  let awake = null;
+  try {
+    if (langs.length) {
+      navigator.storage?.persist?.().catch(() => {});
+      awake = await navigator.wakeLock?.request('screen').catch(() => null);
+      let drawn = 0;
+      await download(langs, { signal: mine.stop.signal, onProgress: (done, total) => { mine.done = done; mine.total = total; if (Date.now() - drawn > 150) { drawn = Date.now(); drawOffline(); } } });
+    }
+    settings.offline = langs;
+    settings.wanted = null;
+    settings.heavy = 0;
+    broken = false;
+    save();
+    local?.close();
+    local = null;
+    await tidy(langs);
+    if (langs.length) toast('Octave now works without internet in these languages.', 4000);
+  } catch (error) {
+    if (!mine.stop.signal.aborted) {
+      problem = error.name === 'QuotaExceededError' ? 'There isn’t enough room on this device. Free some up, or choose fewer languages.'
+        : error.kind === 'wrong' ? 'A file didn’t arrive as it should, so Octave didn’t keep it. Try again later.' : 'The download stopped. Check your connection, then carry on where it left off.';
+    }
+  }
+  awake?.release().catch(() => {});
+  fetching = null;
+  drawOffline(problem);
+  drawSettings();
+  drawTargets();
+  drawNet();
+}
+const openOffline = () => {
+  if (!fetching) want = settings.wanted || (settings.offline.length ? [...settings.offline] : LANGUAGES.map((l) => l.id).filter((id) => settings.targets.includes(id) || id === own));
+  $('#settings').close();
+  drawOffline();
+  $('#offline').showModal();
+};
+$('#offline .chips').addEventListener('click', (e) => {
+  const id = e.target.closest('.chip')?.dataset.id;
+  if (!id || fetching) return;
+  want = LANGUAGES.map((l) => l.id).filter((l) => (l === id ? !want.includes(l) : want.includes(l)));
+  drawOffline();
+});
+$('#getOffline').addEventListener('click', getOffline);
+for (const b of [$('#openOffline'), $('#getReady')]) b.addEventListener('click', () => {
+  if (settings.heavy >= 2 || broken) { settings.heavy = 0; broken = false; save(); drawSettings(); drawNet(); drawTargets(); }
+  openOffline();
+});
+
+// iPhones and iPads close an app that asks for too much memory. If that happens twice, Octave stops trying.
+if (settings.offline.length) {
+  if (vanished()) { settings.heavy++; save(); }
+  complete(settings.offline).then((all) => {
+    if (all) return;
+    settings.wanted = settings.offline;
+    settings.offline = [];
+    save();
+    drawTargets();
+    drawNet();
+  }).catch(() => {});
 }
 
 /* ---------- phrases ---------- */
@@ -1041,7 +1304,7 @@ function keep(now = false) {
   if (!talk || talk.demo || !talk.entries.some(kept)) return;
   const data = {
     id: talk.id, at: talk.at, targets: talk.targets, recap: talk.recap,
-    entries: talk.entries.filter(kept).map((e) => ({ at: e.at, lang: e.lang, text: e.done, ...(e.clip && { clip: { key: e.clip.key, secs: e.clip.secs } }), ...(e.fix && { wrote: e.wrote, fix: e.fix }), ...(e.odd && { odd: true }), ...(e.caution && { caution: true }), ...(e.checked && { checked: true }), t: Object.fromEntries(Object.entries(e.t).filter(([, v]) => v.rev === e.finalRev).map(([k, v]) => [k, v.text])) })),
+    entries: talk.entries.filter(kept).map((e) => ({ at: e.at, lang: e.lang, text: e.done, ...(e.clip && { clip: { key: e.clip.key, secs: e.clip.secs } }), ...(e.here && { here: true, before: e.before }), ...(e.fix && { wrote: e.wrote, fix: e.fix }), ...(e.odd && { odd: true }), ...(e.caution && { caution: true }), ...(e.checked && { checked: true }), t: Object.fromEntries(Object.entries(e.t).filter(([, v]) => v.rev === e.finalRev).map(([k, v]) => [k, v.text])) })),
   };
   const write = () => saveTalk(data).catch(() => toast('This device has no room to save the conversation. Share it to keep a copy.'));
   if (now) return write();
@@ -1054,7 +1317,7 @@ async function drawTalks() {
   list.replaceChildren(...all.map((t) => {
     const li = make('li', '', `<button class="open"><span></span><small></small></button><button class="icon" aria-label="Delete">${icon('trash')}</button>`);
     const [open, bin] = li.children;
-    const waits = t.entries.filter((e) => e.clip).length;
+    const waits = t.entries.filter((e) => e.clip && !e.here).length;
     open.children[0].textContent = t.recap?.title || t.entries.find((e) => e.text)?.text || 'Kept as sound';
     open.children[0].lang = BY_ID[t.recap?.lang || t.entries[0].lang]?.tag || '';
     open.children[1].textContent = `${new Date(t.at).toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock(t.at)} · ${t.entries.length} ${t.entries.length === 1 ? 'line' : 'lines'}${waits ? `, ${waits} to write down` : ''}`;
@@ -1081,7 +1344,7 @@ async function read(id) {
   if (!data) return;
   newTalk();
   talk = { ...talk, id: data.id, at: data.at, targets: data.targets, recap: data.recap || null };
-  talk.entries = data.entries.map((e, i) => newEntry({ id: i, at: e.at, lang: e.lang, sure: true, done: e.text, rev: 1, finalRev: 1, shown: 1, clip: e.clip || null, wrote: e.wrote || '', fix: e.fix || '', odd: !!e.odd, caution: !!e.caution, checked: !!e.checked,
+  talk.entries = data.entries.map((e, i) => newEntry({ id: i, at: e.at, lang: e.lang, sure: true, done: e.text, rev: 1, finalRev: 1, shown: 1, clip: e.clip || null, here: !!e.here, before: e.before || '', wrote: e.wrote || '', fix: e.fix || '', odd: !!e.odd, caution: !!e.caution, checked: !!e.checked,
     t: Object.fromEntries(Object.entries(e.t).map(([k, v]) => [k, { text: v, rev: 1 }])) }));
   translator = null;
   following = false;
@@ -1091,6 +1354,8 @@ async function read(id) {
   drawRecap();
   scroll.scrollTop = 0;
   if (waiting(talk).length) finish(talk);
+  // The app may have been closed before this device had translated everything.
+  else talk.entries.filter((e) => e.here && missing(e).some((l) => ready().includes(l))).forEach(request);
 }
 
 function asText() {
@@ -1156,6 +1421,9 @@ function drawSettings() {
   $('#early').checked = settings.early;
   $('#best').checked = settings.best;
   $('#bestState').textContent = settings.neon === 'yes' ? 'Reads the hard lines and the finished conversation. About a cent each time.' : 'Reads the hard lines. Google includes it with paid keys only; until then Octave uses the free models.';
+  $('#openOffline').closest('.row').hidden = !possible();
+  $('#offlineState').textContent = settings.heavy >= 2 || broken ? 'Switched off, because this device couldn’t run it' : settings.offline.length ? `${settings.offline.length > 4 ? `${settings.offline.length} languages` : named(settings.offline)} on this device` : 'Download languages to use Octave anywhere';
+  $('#openOffline').textContent = settings.heavy >= 2 || broken ? 'Try again' : settings.offline.length ? 'Change' : 'Choose';
   $('#words').value = settings.words.join(', ');
   $('#version').textContent = `Version ${VERSION}`;
   $('#keyState').textContent = settings.key ? `Saved, ends in ${settings.key.slice(-4)}` : 'Not added yet';
