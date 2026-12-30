@@ -1,0 +1,12 @@
+{
+  "name": "octave",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Live conversation transcripts and translation in eight languages.",
+  "scripts": {
+    "start": "node tools/serve.mjs",
+    "stamp": "node tools/stamp.mjs",
+    "test": "node --test tests/unit.test.mjs && node --test tests/app.test.mjs"
+  }
+}

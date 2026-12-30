@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Octave</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Live conversation transcripts and translation in eight languages.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Octave">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="preload" href="fonts/funnel-display-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/app.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <g id="i-talks" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16M4 12h16M4 17.5h9"/></g>
+    <g id="i-tune" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8h8M18 8h2M4 16h2M12 16h8"/><circle cx="15" cy="8" r="2.6"/><circle cx="9" cy="16" r="2.6"/></g>
+    <g id="i-mic" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></g>
+    <g id="i-pause" fill="currentColor"><rect x="7" y="5.5" width="3.6" height="13" rx="1.3"/><rect x="13.4" y="5.5" width="3.6" height="13" rx="1.3"/></g>
+    <g id="i-close" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></g>
+    <g id="i-back" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></g>
+    <g id="i-share" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14.5V3.5M8 7l4-3.6L16 7M7.5 10.5H6.8A1.8 1.8 0 0 0 5 12.3v6.4a1.8 1.8 0 0 0 1.8 1.8h10.4a1.8 1.8 0 0 0 1.8-1.8v-6.4a1.8 1.8 0 0 0-1.8-1.8h-.7"/></g>
+    <g id="i-trash" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M10 7V4.8h4V7M6.8 7l.8 12.2h8.8L17.2 7"/></g>
+    <g id="i-say" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.7v4.6h3l4.3 3.6V6.1L7.5 9.7zM15.3 9.2a4 4 0 0 1 0 5.6M17.8 6.7a7.5 7.5 0 0 1 0 10.6"/></g>
+    <g id="i-face" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M5 12h14M9 16.5h6M9 7.5h6"/></g>
+    <g id="i-down" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v13M6.5 12.5 12 18l5.5-5.5"/></g>
+    <g id="i-check" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 12.5 4 4 8-9"/></g>
+    <g id="i-more" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9.5 6 6 6-6"/></g>
+    <g id="i-plus" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></g>
+  </defs>
+</svg>
+
+<main id="home" class="view">
+  <div class="bloom" aria-hidden="true"></div>
+  <header class="bar">
+    <div class="brand"><svg class="mark" viewBox="0 0 64 28" aria-hidden="true"></svg>octave</div>
+    <button class="icon" id="openTalks" aria-label="Saved conversations"><svg viewBox="0 0 24 24"><use href="#i-talks"/></svg></button>
+    <button class="icon" id="openSettings" aria-label="Settings"><svg viewBox="0 0 24 24"><use href="#i-tune"/></svg></button>
+  </header>
+  <div class="intro">
+    <h1>Translate into</h1>
+    <p>Speak any of these eight. Octave hears which one it is.</p>
+  </div>
+  <div class="picker">
+    <canvas aria-hidden="true"></canvas>
+    <div class="rows" role="group" aria-label="Languages to translate into"></div>
+  </div>
+  <footer class="begin">
+    <button class="cta" id="start"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mic"/></svg><span>Start listening</span></button>
+    <div class="aside">
+      <button class="quiet" id="demo">Watch a demo</button>
+      <button class="quiet" id="install" hidden>Install the app</button>
+    </div>
+  </footer>
+</main>
+
+<main id="live" class="view" hidden>
+  <header class="bar">
+    <button class="icon" id="back" aria-label="Back"><svg viewBox="0 0 24 24"><use href="#i-back"/></svg></button>
+    <div class="status" id="status" role="status"></div>
+    <button class="langs" id="openLangs" aria-label="Change languages"></button>
+    <button class="icon" id="share" aria-label="Share transcript"><svg viewBox="0 0 24 24"><use href="#i-share"/></svg></button>
+  </header>
+  <div class="scroll" id="scroll" tabindex="-1">
+    <div class="talk" id="talk" role="log" aria-label="Conversation"></div>
+    <p class="hush" id="hush"></p>
+  </div>
+  <button class="latest" id="latest" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-down"/></svg>Latest</button>
+  <footer class="dock" id="dock">
+    <canvas id="wave" aria-hidden="true"></canvas>
+    <button class="side" id="end">End</button>
+    <button class="play" id="toggle" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pause"/></svg></button>
+    <button class="side" id="openFace"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-face"/></svg>Face to face</button>
+  </footer>
+</main>
+
+<main id="face" class="view" hidden>
+  <section class="half far" aria-label="Other person"><div class="words"></div><label class="who"><span></span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-more"/></svg><select aria-label="Language on this side"></select></label></section>
+  <div class="seam">
+    <canvas aria-hidden="true"></canvas>
+    <button class="icon" id="closeFace" aria-label="Back to transcript"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button>
+    <button class="play" id="toggleFace" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pause"/></svg></button>
+  </div>
+  <section class="half near" aria-label="You"><div class="words"></div><label class="who"><span></span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-more"/></svg><select aria-label="Language on this side"></select></label></section>
+</main>
+
+<dialog id="setup" class="sheet" aria-labelledby="setupTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="setupTitle">Connect a free Google key</h2>
+  <p class="lead">Octave uses Google’s Gemini to hear and translate all eight languages. You do this once on each device.</p>
+  <div class="note" id="installFirst" hidden>
+    <strong>Install first.</strong> In Safari, tap <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-share"/></svg> Share, then <b>Add to Home Screen</b>, and open Octave from there. The installed app can’t see a key you save here.
+  </div>
+  <ol class="steps">
+    <li>
+      <h3>Get your key</h3>
+      <p>Sign in with Google, tap <b>Create API key</b>, then copy it.</p>
+      <a class="second" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Open Google AI Studio</a>
+    </li>
+    <li>
+      <h3>Paste it here</h3>
+      <div class="field"><input id="key" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Google API key" placeholder="Your key"><button class="second" id="paste" type="button">Paste</button></div>
+      <p class="problem" id="keyProblem" role="alert"></p>
+    </li>
+  </ol>
+  <button class="cta" id="saveKey" type="button"><span>Save and start</span></button>
+  <p class="fine">Your key is kept on this device. Sound and text go straight from it to Google. On a free key, Google may use them to improve its products; on a paid key it does not.</p>
+</dialog>
+
+<dialog id="settings" class="sheet" aria-labelledby="settingsTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="settingsTitle">Settings</h2>
+  <div class="row"><span id="sizeLabel">Text size</span><div class="sizes" role="radiogroup" aria-labelledby="sizeLabel"></div></div>
+  <label class="row"><span>Translate mid-sentence<small>Shows a draft while someone is still talking. Uses more of your allowance.</small></span><input type="checkbox" class="switch" id="early"></label>
+  <div class="row"><span>Google key<small id="keyState"></small></span><button class="second" id="changeKey"></button></div>
+  <div class="row" id="installRow"><span>Install on this device<small id="installHow"></small></span></div>
+  <p class="fine">Conversations are saved on this device only.</p>
+</dialog>
+
+<dialog id="langs" class="sheet" aria-labelledby="langsTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="langsTitle">Translate into</h2>
+  <div class="chips" role="group" aria-labelledby="langsTitle"></div>
+</dialog>
+
+<dialog id="talks" class="sheet" aria-labelledby="talksTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="talksTitle">Saved conversations</h2>
+  <ul class="list"></ul>
+</dialog>
+
+<dialog id="howInstall" class="sheet" aria-labelledby="howTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="howTitle">Put Octave on your Home Screen</h2>
+  <ol class="steps">
+    <li><h3>Open this page in Safari</h3><p>Skip this if you are already there.</p></li>
+    <li><h3>Tap Share</h3><p>The square with an arrow, <svg class="inline" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-share"/></svg>. On some versions it is behind the ••• button.</p></li>
+    <li><h3>Choose Add to Home Screen</h3><p>Then tap Add. Octave opens full screen from its own icon.</p></li>
+  </ol>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
