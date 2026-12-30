@@ -1,10 +1,12 @@
-// Eight strings, one per language.
+// One string per language.
 //   PickerStrings: straight strings beside the language names. Choosing one plucks it.
 //   OctaveWave:    the same strings swinging together an octave up, which draws an 8 on its side.
 //                  Silence closes them to a single line. A voice opens them into the spectrum.
 import { LANGUAGES } from './languages.js';
 
 const TAU = Math.PI * 2;
+const N = LANGUAGES.length;
+const MID = (N - 1) / 2;
 const QUIET = '#c6cfde';
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -46,9 +48,9 @@ export class PickerStrings extends Field {
   constructor(canvas, rows) {
     super(canvas);
     this.rows = rows; // the row buttons
-    this.swing = new Float32Array(8);
-    this.since = new Float32Array(8);
-    this.mix = new Float32Array(8);
+    this.swing = new Float32Array(N);
+    this.since = new Float32Array(N);
+    this.mix = new Float32Array(N);
     this.measure();
   }
   measure() {
@@ -98,7 +100,7 @@ export class OctaveWave extends Field {
   constructor(canvas) {
     super(canvas);
     this.open = 0;
-    this.bands = new Float32Array(8);
+    this.bands = new Float32Array(N);
     this.level = 0;
     this.alive = false; // listening, rather than paused
     this.voice = null; // the language being spoken
@@ -113,12 +115,12 @@ export class OctaveWave extends Field {
     c.globalCompositeOperation = 'multiply';
     const reach = h * 0.45;
     const steps = Math.max(48, Math.round(w / 7));
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < N; i++) {
       const lang = LANGUAGES[i];
       const lit = this.on.has(lang.id) || this.voice === lang.id;
       const band = (now.bands?.[i] || 0) * (this.alive ? 1 : 0);
       this.bands[i] += (band - this.bands[i]) * Math.min(1, dt * (band > this.bands[i] ? 14 : 5));
-      const place = (i - 3.5) / 3.5;
+      const place = (i - MID) / MID;
       const ripple = still.matches ? 0 : this.bands[i] * reach * 0.2;
       c.beginPath();
       for (let s = 0; s <= steps; s++) {

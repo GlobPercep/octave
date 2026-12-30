@@ -1,10 +1,15 @@
-import { LANGUAGES, BY_ID, detect, joinText, otherName } from './languages.js';
+import { LANGUAGES, BY_ID, detect, guessLanguage, joinText, otherName } from './languages.js';
 import { Mic } from './mic.js';
 import { Transcriber } from './transcriber.js';
-import { Translator, checkKey } from './translator.js';
+import { Gemini, NEON, checkKey } from './gemini.js';
+import { Translator, Reviewer } from './translator.js';
+import { correct, numberTrouble, wrongLanguage } from './checks.js';
+import { recap } from './recap.js';
 import { PickerStrings, OctaveWave } from './strings.js';
 import { DemoTranscriber } from './demo.js';
 import { loadSettings, saveSettings, saveTalk, getTalk, deleteTalk, listTalks } from './store.js';
+
+const VERSION = '2.0';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -20,8 +25,9 @@ const settings = loadSettings();
 const isApple = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1);
 const isInstalled = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
+const own = (navigator.languages || []).map((c) => detect(c, '').lang).find((l) => BY_ID[l]);
 if (!Array.isArray(settings.targets)) {
-  const mine = (navigator.languages || []).map((c) => detect(c, '').lang).find((l) => BY_ID[l]) || 'en';
+  const mine = own || 'en';
   settings.targets = mine === 'en' ? ['en', 'zh'] : [mine, 'en'];
 }
 settings.targets = LANGUAGES.map((l) => l.id).filter((id) => settings.targets.includes(id));
@@ -49,10 +55,14 @@ function toast(text, ms = 4200) {
   toastTimer = setTimeout(() => { el.hidden = true; document.body.append(el); }, ms);
 }
 
-for (const d of $$('dialog')) d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+for (const d of $$('dialog')) {
+  d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+  d.addEventListener('close', () => renew());
+}
+const until = async (test, ms) => { const end = Date.now() + ms; while (!test() && Date.now() < end) await new Promise((go) => setTimeout(go, 150)); };
 
 $('.mark').innerHTML = LANGUAGES.map((l, i) => {
-  const place = (i - 3.5) / 3.5;
+  const place = i / ((LANGUAGES.length - 1) / 2) - 1;
   let d = '';
   for (let s = 0; s <= 32; s++) d += `${s ? 'L' : 'M'}${(1.5 + (61 * s) / 32).toFixed(1)} ${(14 + Math.sin((Math.PI * 2 * s) / 32) * place * 12.5).toFixed(2)}`;
   return `<path d="${d}" stroke="${l.hue}"/>`;
@@ -78,7 +88,9 @@ function drawTargets() {
   for (const f of [pickerStrings, wave, seam]) f.on = on;
   $('#start').disabled = !on.size;
   $('#start span').textContent = on.size ? 'Start listening' : 'Choose a language';
-  $('#openLangs').innerHTML = settings.targets.map((id) => `<i style="--hue:${BY_ID[id].hue}"></i>`).join('') + icon('plus');
+  $('#startFace').disabled = !on.size;
+  $('#demo').hidden = settings.talks > 0; // it stays in Settings
+  $('#openLangs').innerHTML = settings.targets.slice(0, 4).map((id) => `<i style="--hue:${BY_ID[id].hue}"></i>`).join('') + icon('plus');
   $('#openLangs').setAttribute('aria-label', `Translating into ${settings.targets.map((id) => BY_ID[id].english).join(', ')}. Change`);
 }
 
@@ -115,7 +127,9 @@ $('#openLangs').addEventListener('click', () => $('#langs').showModal());
 let talk = null; // { id, at, targets, entries, demo }
 let mic = null;
 let ear = null; // whoever turns sound into text: the real recogniser or the demo
+let gemini = null;
 let translator = null;
+let reviewer = null;
 let phase = 'idle'; // connecting | live | reconnecting | paused | ended
 const byUid = new Map();
 
@@ -123,11 +137,16 @@ const wordsOf = (e) => joinText(e.done, e.live);
 const ENDED = /[.!?。！？…]["'”’」』）)]*$/;
 
 function newTalk(demo = false) {
-  talk = { id: Date.now(), at: Date.now(), targets: settings.targets, entries: [], demo };
+  talk = { id: Date.now(), at: Date.now(), targets: settings.targets, entries: [], demo, recap: null };
   byUid.clear();
+  spoken.length = 0;
   $('#talk').replaceChildren();
+  $('#recap').replaceChildren();
   following = true;
 }
+
+// wrote: the line before a misheard word was put right. odd: it may be misheard. caution: the numbers do not match. checked: read twice.
+const newEntry = (e) => ({ lang: null, sure: false, done: '', live: '', heard: 0, rev: 0, finalRev: 0, shown: 0, t: {}, lost: false, draftAt: 0, draftOf: 0, wrote: '', fix: '', odd: false, caution: false, checked: false, ...e });
 
 function entryFor(uid, text, code) {
   const known = byUid.get(uid);
@@ -135,8 +154,10 @@ function entryFor(uid, text, code) {
   const { lang, sure } = detect(code, text);
   const last = talk.entries.at(-1);
   // The recogniser cuts at short breaths. Carry on the same line if the sentence was not finished.
-  const carriesOn = last && !last.live && Date.now() - last.heard < 1600 && last.done.length < 220 && !ENDED.test(last.done) && last.lang === lang;
-  const entry = carriesOn ? last : { id: talk.entries.length, at: Date.now(), lang, sure, done: '', live: '', heard: 0, rev: 0, finalRev: 0, shown: 0, t: {}, lost: false, draftAt: 0, draftOf: 0 };
+  // Thai has no full stop to go by, so there only a short piece is taken to be unfinished.
+  const most = lang === 'th' ? 30 : 220;
+  const carriesOn = last && !last.live && Date.now() - last.heard < 1600 && last.done.length < most && !ENDED.test(last.done) && last.lang === lang;
+  const entry = carriesOn ? last : newEntry({ id: talk.entries.length, at: Date.now(), lang, sure });
   if (!carriesOn) talk.entries.push(entry);
   byUid.set(uid, entry);
   return entry;
@@ -161,7 +182,7 @@ function onFinal(uid, text, code, ready) {
   e.live = '';
   e.heard = Date.now();
   e.finalRev = ++e.rev;
-  e.lost = false;
+  e.lost = e.checked = e.odd = e.caution = false;
   byUid.delete(uid);
   if (ready) setTimeout(() => { e.t = Object.fromEntries(Object.entries(ready).map(([k, v]) => [k, { text: v, rev: e.finalRev }])); draw(e); drawFace(); }, 420);
   else request(e);
@@ -170,7 +191,7 @@ function onFinal(uid, text, code, ready) {
   keep();
 }
 
-const context = (e) => talk.entries.slice(Math.max(0, e.id - 4), e.id).map((x) => `${BY_ID[x.lang]?.english || 'Someone'}: ${wordsOf(x)}`);
+const context = (e, lines = 6) => talk.entries.slice(Math.max(0, e.id - lines), e.id).filter((x) => x.done || x.live).map((x) => `${BY_ID[x.lang]?.english || 'Someone'}: ${wordsOf(x)}`);
 const missing = (e) => settings.targets.filter((id) => !(e.sure && id === e.lang) && e.t[id]?.rev !== e.finalRev);
 
 /** Translate a finished line into every chosen language it does not have yet. */
@@ -193,27 +214,102 @@ function draft(e) {
   translator.submit({ id: e.id, rev: ++e.rev, text, from: e.sure ? e.lang : null, targets, context: context(e), final: false });
 }
 
-function onResult(owner, { id, rev, final, from, text }) {
+/** Face to face, whoever speaks a third language gets the other side, unless the languages were chosen by hand. */
+function followSpeaker(e) {
+  if (views.face.hidden || talk.pairChosen || talk.demo || !BY_ID[e.lang] || settings.pair.includes(e.lang)) return;
+  if (e.done.length < (/[\u0e00-\u0e7f\u3040-\u9fff\uac00-\ud7af]/.test(e.done) ? 4 : 12)) return;
+  setPair([e.lang, settings.pair[1]]);
+}
+
+function onResult(owner, { id, rev, final, from, misheard, meant, sense, text }) {
   if (talk !== owner) return;
   const e = talk.entries[id];
   if (!e || (final ? rev !== e.finalRev : rev < e.finalRev || rev < e.shown)) return;
   e.shown = rev;
-  if (!e.sure && BY_ID[from]) { e.lang = from; if (final) e.sure = true; }
+  // The recogniser can put the wrong language on a short line. Two others agreeing outweigh it.
+  const relabelled = final && BY_ID[from] && from !== e.lang && (!e.sure || guessLanguage(e.done) === from);
+  if (relabelled || (!e.sure && BY_ID[from])) e.lang = from;
+  if (final) {
+    e.sure = true;
+    putRight(e, misheard, meant);
+    if (sense && sense !== 'clear') e.odd = true;
+  }
   for (const [lang, value] of Object.entries(text)) e.t[lang] = { text: value, rev, early: !final };
   draw(e);
+  if (final) followSpeaker(e);
   drawFace();
-  if (final) keep();
+  if (!final) return;
+  keep();
+  if (missing(e).length) { if (relabelled) request(e); return; }
+  readAgain(e);
+  aloud(e);
 }
 
-function startTranslator() {
+/** One misheard word. Anything bigger than that is not trusted, and the line is marked instead. */
+function putRight(e, misheard, meant) {
+  if (!misheard?.trim() || !meant?.trim() || misheard.trim() === meant.trim()) return false;
+  const line = correct(e.done, misheard, meant);
+  if (!line) { e.odd = true; return false; }
+  e.wrote ||= e.done;
+  e.fix = misheard.trim();
+  e.done = line;
+  e.odd = false;
+  return true;
+}
+
+const finals = (e) => Object.fromEntries(Object.entries(e.t).filter(([id, v]) => v.rev === e.finalRev && id !== e.lang).map(([id, v]) => [id, v.text]));
+const trouble = (e) => Object.values(finals(e)).map((v) => numberTrouble(e.done, v)).find(Boolean) || '';
+
+/** Hand a translated line to the second reader. */
+function readAgain(e) {
+  if (e.live || !reviewer) return;
+  const numbers = trouble(e);
+  reviewer.add({ id: e.id, rev: e.finalRev, from: e.lang, text: e.done, t: finals(e), why: numbers ? `the numbers do not match: ${numbers}` : e.odd ? 'a word may be misheard' : '' });
+}
+
+function onRead(owner, line, row) {
+  if (talk !== owner) return;
+  const e = talk.entries[line.id];
+  if (!e || e.finalRev !== line.rev) return;
+  e.checked = true;
+  const wrongWord = row?.misheard?.trim() && row.meant?.trim() && row.misheard.trim() !== row.meant.trim();
+  if (row && (putRight(e, row.misheard, row.meant) || !wrongWord)) {
+    for (const lang of Object.keys(finals(e))) {
+      const value = String(row[lang] ?? '').trim();
+      if (value && value !== e.t[lang].text && !wrongLanguage(lang, value)) e.t[lang] = { text: value, rev: e.finalRev, changed: true };
+    }
+  }
+  e.caution = !!trouble(e);
+  draw(e);
+  drawFace();
+  keep();
+}
+
+function startEngine() {
   translator?.close();
+  reviewer?.close();
   const owner = talk;
+  const words = () => settings.words;
+  gemini = new Gemini({ key: settings.key });
   translator = new Translator({
-    key: settings.key,
-    onResult: (r) => onResult(owner, r),
+    gemini, words,
+    onResult: (result) => onResult(owner, result),
     onFail: (id, rev) => { const e = talk === owner && talk.entries[id]; if (e && rev === e.finalRev) { e.lost = true; draw(e); } },
     onError: (kind) => { if (talk === owner) problem(kind); },
   });
+  reviewer = new Reviewer({
+    gemini, words, best: () => settings.best,
+    context: (line) => context(owner.entries[line.id], 8),
+    onRead: (line, row) => { onRead(owner, line, row); rememberNeon(); },
+  });
+}
+const rememberNeon = () => { const now = gemini?.access(NEON); if (now && now !== settings.neon) { settings.neon = now; save(); } };
+
+/** Lines that failed while there was no connection. */
+function retryLost() {
+  if (!talk || !translator) return;
+  translator.nudge();
+  for (const e of talk.entries) if (e.lost) { e.lost = false; draw(e); request(e); }
 }
 
 /* ---------- drawing the conversation ---------- */
@@ -226,10 +322,19 @@ scroll.addEventListener('scroll', () => {
 }, { passive: true });
 $('#latest').addEventListener('click', () => { following = true; scroll.scrollTo({ top: scroll.scrollHeight, behavior: 'smooth' }); });
 
+function tappable(el, act, title) {
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
+  el.title = title;
+  el.addEventListener('click', () => { if (!String(getSelection())) act(); });
+  el.addEventListener('keydown', (ev) => { if (ev.target === el && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); act(); } });
+}
+
 function draw(e) {
   if (!e.el) {
-    e.el = make('article', 'turn', `<div class="lineup said"><span class="badge"></span><p class="text"><span></span><span class="live"></span></p><time title="${clock(e.at)}">${shortClock(e.at)}</time></div><div class="outs"></div>`);
+    e.el = make('article', 'turn', `<div class="lineup said"><span class="badge"></span><p class="text"><span></span><span class="live"></span></p><span class="meta"><time title="${clock(e.at)}">${shortClock(e.at)}</time><i class="tick" title="Read twice" hidden>${icon('check')}</i></span><p class="remark" hidden></p></div><div class="outs"></div>`);
     e.outs = {};
+    tappable($('.said .text', e.el), () => { if (e.done && !e.live && !talk.demo) openFix(e); }, 'Fix the words');
     $('#talk').append(e.el);
   }
   const said = $('.said', e.el);
@@ -242,6 +347,12 @@ function draw(e) {
   text.children[0].textContent = e.done;
   text.children[1].textContent = e.live ? joinText(e.done, e.live).slice(e.done.length) : '';
 
+  $('.tick', said).hidden = !e.checked || e.odd || e.caution;
+  const note = $('.remark', said);
+  note.textContent = e.live ? '' : e.odd && (e.checked || !reviewer) ? 'This may be misheard. Tap the words to fix them.' : e.caution ? 'Check the numbers in this line.' : e.fix ? `Corrected from “${e.fix}”` : '';
+  note.hidden = !note.textContent;
+  note.classList.toggle('warn', e.odd || e.caution);
+
   const wanted = talk.targets.filter((id) => id !== e.lang);
   e.el.classList.toggle('plain', !wanted.length);
   for (const id of Object.keys(e.outs)) if (!wanted.includes(id)) { e.outs[id].remove(); delete e.outs[id]; }
@@ -251,6 +362,7 @@ function draw(e) {
       line = e.outs[id] = make('div', 'lineup into', `<span class="badge" title="${BY_ID[id].english}">${BY_ID[id].badge}</span><p class="text" lang="${BY_ID[id].tag}"></p><button class="say" aria-label="Hear it in ${BY_ID[id].english}">${icon('say')}</button>`);
       tint(line, id);
       $('.say', line).addEventListener('click', (ev) => say(ev.currentTarget, e.t[id]?.text, id));
+      tappable($('.text', line), () => { if (e.t[id] && line.dataset.state === 'text') openBig(e.t[id].text, id); }, 'Show full screen');
     }
     const box = $('.outs', e.el);
     if (box.children[i] !== line) box.insertBefore(line, box.children[i] || null);
@@ -261,12 +373,15 @@ function draw(e) {
     line.classList.toggle('early', !!got && (got.early || got.rev !== e.finalRev || !!e.live));
     line.classList.toggle('wait', state === 'wait');
     line.classList.toggle('lost', state === 'lost');
-    if (state === 'text') { if (body.textContent !== got.text || body.children.length) body.textContent = got.text; }
+    if (state === 'text') {
+      if (body.textContent !== got.text || body.children.length) body.textContent = got.text;
+      if (got.changed) { got.changed = false; line.classList.remove('changed'); void line.offsetWidth; line.classList.add('changed'); }
+    }
     else if (line.dataset.state !== state) {
       if (state === 'wait') body.innerHTML = '<i></i><i></i><i></i>';
       if (state === 'lost') {
         body.innerHTML = 'Not translated. <button>Try again</button>';
-        $('button', body).addEventListener('click', () => { e.lost = false; if (!translator) startTranslator(); draw(e); request(e); });
+        $('button', body).addEventListener('click', (ev) => { ev.stopPropagation(); e.lost = false; if (!translator) startEngine(); draw(e); request(e); });
       }
     }
     line.dataset.state = state;
@@ -295,15 +410,16 @@ function hush() {
   speechSynthesis.cancel();
   if (mic) mic.muted = false;
 }
-function say(button, text, id) {
-  if (!('speechSynthesis' in window)) return toast('This device can’t read aloud.');
+function say(button, text, id, { rate = 1, quietly = false } = {}) {
+  if (!('speechSynthesis' in window)) return quietly || toast('This device can’t read aloud.');
   const again = speaking === button;
   hush();
-  if (again || !text) return;
+  if ((again && !quietly) || !text) return;
   const voice = voiceFor(id);
   if (voice === null) return toast(`This device has no ${BY_ID[id].english} voice. You can add one in its accessibility settings, under spoken content.`, 6000);
   const u = new SpeechSynthesisUtterance(text);
   u.lang = voice?.lang || BY_ID[id].voices[0];
+  u.rate = rate;
   if (voice) u.voice = voice;
   speaking = button;
   button.classList.add('on');
@@ -319,6 +435,81 @@ function say(button, text, id) {
   }, 400);
 }
 if ('speechSynthesis' in window) speechSynthesis.getVoices(); // starts loading them
+
+// Face to face, each translation can be read out by itself, once nobody is talking.
+const spoken = [];
+function aloud(e) {
+  if (!settings.aloud || views.face.hidden || !settings.pair?.includes(e.lang)) return;
+  const id = settings.pair.find((x) => x !== e.lang);
+  if (e.t[id]) { spoken.push({ e, id, at: Date.now() }); sayNext(); }
+}
+let sayTimer;
+function sayNext() {
+  clearTimeout(sayTimer);
+  while (spoken.length && Date.now() - spoken[0].at > 15_000) spoken.shift();
+  if (!spoken.length || views.face.hidden || !settings.aloud) { spoken.length = 0; return; }
+  const last = talk?.entries.at(-1);
+  if (speaking || last?.live || Date.now() - (last?.heard || 0) < 500) { sayTimer = setTimeout(sayNext, 250); return; }
+  const { e, id } = spoken.shift();
+  say($('#aloud'), e.t[id]?.text, id, { quietly: true });
+  sayTimer = setTimeout(sayNext, 400);
+}
+function drawAloud() {
+  const b = $('#aloud');
+  b.setAttribute('aria-pressed', settings.aloud);
+  b.innerHTML = icon(settings.aloud ? 'say' : 'mute');
+}
+$('#aloud').addEventListener('click', () => {
+  settings.aloud = !settings.aloud;
+  save();
+  drawAloud();
+  if (!settings.aloud) { spoken.length = 0; hush(); return toast('Translations are no longer read aloud.', 2500); }
+  // iOS only lets an app speak by itself after it has spoken from a tap.
+  if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
+  toast('Each translation is now read aloud.', 2500);
+});
+
+/* ---------- one line: full screen, or fixing the words ---------- */
+
+let big = null;
+function openBig(text, id) {
+  big = { text, id };
+  const p = $('#big p');
+  p.textContent = text;
+  p.lang = BY_ID[id].tag;
+  tint($('#big'), id);
+  $('#big').showModal();
+  let size = Math.min(120, innerWidth / 5);
+  do p.style.fontSize = `${size}px`; while ((p.scrollHeight > p.clientHeight + 1 || p.scrollWidth > p.clientWidth + 1) && (size *= 0.93) > 18);
+}
+$('#big .hear').addEventListener('click', (e) => say(e.currentTarget, big.text, big.id));
+$('#big .slow').addEventListener('click', (e) => say(e.currentTarget, big.text, big.id, { rate: 0.6 }));
+$('#big .turn-round').addEventListener('click', () => $('#big').classList.toggle('turned'));
+$('#big').addEventListener('close', () => { hush(); $('#big').classList.remove('turned'); });
+
+let fixing = null;
+$('#fixLang').innerHTML = LANGUAGES.map((l) => `<option value="${l.id}">${l.name}</option>`).join('');
+function openFix(e) {
+  fixing = e;
+  $('#fixText').value = e.done;
+  $('#fixText').lang = BY_ID[e.lang]?.tag || '';
+  $('#fixLang').value = BY_ID[e.lang] ? e.lang : 'en';
+  $('#fixWas').textContent = e.wrote && e.wrote !== e.done ? `First written as: ${e.wrote}` : '';
+  $('#fix').showModal();
+}
+$('#saveFix').addEventListener('click', () => {
+  const e = fixing;
+  const text = $('#fixText').value.replace(/\s+/g, ' ').trim();
+  $('#fix').close();
+  if (!text || !talk?.entries.includes(e) || (text === e.done && $('#fixLang').value === e.lang)) return;
+  if (!settings.key) return openSetup();
+  Object.assign(e, { done: text, lang: $('#fixLang').value, sure: true, wrote: '', fix: '', odd: false, caution: false, checked: false, lost: false, finalRev: ++e.rev });
+  if (!translator) startEngine();
+  draw(e);
+  drawFace();
+  request(e);
+  keep();
+});
 
 /* ---------- listening ---------- */
 
@@ -363,19 +554,19 @@ async function listen() {
   clearTimeout(hangUpLater);
   hush();
   mic?.stop();
-  mic = new Mic({ onChunk: (b) => ear?.push?.(b), onLost: regain });
+  mic = new Mic({ onChunk: (b, level) => ear?.push?.(b, level), onLost: regain });
   wave.source = seam.source = () => { mic?.sample(); return mic || { level: 0 }; };
   const mine = mic;
   setPhase(ear?.running ? 'live' : 'connecting');
   if (!ear?.running) {
     ear = new Transcriber({
-      key: settings.key, onInterim, onFinal,
+      key: settings.key, words: settings.words, onInterim, onFinal,
       onState: (s) => { if (phase !== 'paused' && phase !== 'ended') setPhase(s); },
       onError: (kind) => problem(kind),
     });
     ear.start();
   }
-  if (!translator) startTranslator();
+  if (!translator) startEngine();
   try { await mine.start(); } catch (error) {
     if (mic !== mine) return;
     pause();
@@ -404,7 +595,13 @@ function toggle() {
 
 /** The microphone stopped by itself: a phone call, another app, or time in the background. */
 let regaining = false;
-async function regain() {
+let silentAt = 0;
+async function regain(why) {
+  if (why === 'silent') {
+    // Nothing but silence, not even the hiss of a room. Try the microphone once more before saying so.
+    if (Date.now() - silentAt < 60_000) return toast('No sound is coming from the microphone. Is another app or a call using it?', 7000);
+    silentAt = Date.now();
+  }
   if (regaining || document.hidden || talk?.demo || !['live', 'connecting', 'reconnecting'].includes(phase)) return;
   regaining = true;
   const old = mic;
@@ -413,6 +610,12 @@ async function regain() {
   try { await mic.start(); } catch (error) { pause(); toast('Paused while you were away. Tap the button to carry on.'); }
   regaining = false;
 }
+
+setInterval(() => {
+  if (phase !== 'live' || !talk || talk.demo || talk.toldNoise || !mic?.noisy) return;
+  talk.toldNoise = true;
+  toast('It’s loud here. Hold the device closer to whoever is speaking.', 6000);
+}, 2000);
 
 async function end() {
   hush();
@@ -428,16 +631,75 @@ async function end() {
   if (talk !== was) return;
   ear = null;
   if (!was.entries.length) return goHome();
+  settings.talks++;
+  save();
+  following = false;
   setPhase('ended');
   show('live');
   scroll.scrollTop = 0;
   await keep(true);
+  finish(was);
 }
+
+/** After the last word: read what has not been read twice, then sum up. */
+async function finish(was) {
+  const here = () => talk === was && phase === 'ended';
+  if (was.entries.length < 3 || !translator) return;
+  drawRecap('Reading it through once more…');
+  await until(() => !here() || translator.idle, 15_000);
+  if (!here()) return;
+  // Neon goes over the whole conversation, where the key includes it.
+  if (settings.best && (gemini.access(NEON) || settings.neon) === 'yes') was.entries.slice(-96).forEach(readAgain);
+  reviewer.flush();
+  await until(() => !here() || reviewer.idle, 60_000);
+  if (here()) sumUp(was);
+}
+async function sumUp(was) {
+  if (!settings.key) return openSetup();
+  if (!translator) startEngine();
+  drawRecap('Writing a short summary…');
+  try {
+    const lines = was.entries.filter((e) => e.done).map((e) => ({ lang: e.lang, text: e.done }));
+    was.recap = await recap(gemini, lines, own || was.targets[0], settings.best);
+    rememberNeon();
+  } catch { if (talk === was) toast('The summary didn’t come through. The transcript is saved.'); }
+  if (talk !== was) return;
+  drawRecap();
+  keep(true);
+}
+function drawRecap(busy = '') {
+  const box = $('#recap');
+  box.replaceChildren();
+  if (busy) return box.append(make('p', 'busy', `<i></i><i></i><i></i> ${busy}`));
+  const made = talk.recap;
+  if (!made) {
+    if (talk.entries.length < 3 || talk.demo) return;
+    const b = make('button', 'second', 'Sum it up');
+    b.addEventListener('click', () => sumUp(talk));
+    return box.append(b);
+  }
+  const card = make('section', 'card', '<h2></h2><ul></ul>');
+  card.lang = BY_ID[made.lang]?.tag || '';
+  card.firstChild.textContent = made.title;
+  card.lastChild.append(...made.points.map((x) => { const li = make('li'); li.textContent = x; return li; }));
+  box.append(card);
+}
+$('#carryOn').addEventListener('click', () => {
+  if (!settings.key) return openSetup();
+  $('#recap').replaceChildren();
+  talk.recap = null;
+  settings.targets = talk.targets;
+  drawTargets();
+  following = true;
+  listen();
+  talk.entries.forEach(draw);
+});
 
 function goHome() {
   hush();
   translator?.close();
-  translator = null;
+  reviewer?.close();
+  translator = reviewer = gemini = null;
   ear?.close?.();
   ear = null;
   talk = null;
@@ -445,24 +707,30 @@ function goHome() {
   sleepAgain();
   show('home');
   drawTargets();
+  renew();
 }
 
-$('#start').addEventListener('click', () => {
+let wantsFace = false;
+function begin(face = wantsFace) {
+  wantsFace = face;
   if (!settings.key) return openSetup();
-  begin();
-});
-function begin() {
   newTalk();
   show('live');
   listen();
+  if (face) openFace();
 }
-$('#demo').addEventListener('click', () => {
+$('#start').addEventListener('click', () => begin(false));
+$('#startFace').addEventListener('click', () => begin(true));
+for (const b of [$('#demo'), $('#demoAgain')]) b.addEventListener('click', () => {
+  $('#settings').close();
   newTalk(true);
-  ear = new DemoTranscriber({ onInterim, onFinal, onEnd: () => { if (talk?.demo) { setPhase('paused'); $('#status').textContent = 'End of demo'; ear.i = 0; } } });
+  const shown = talk;
+  const onFix = (misheard, meant) => { const e = talk === shown && talk.entries.at(-1); if (e && putRight(e, misheard, meant)) draw(e); };
+  ear = new DemoTranscriber({ onInterim, onFinal, onFix, onEnd: () => { if (talk?.demo) { setPhase('paused'); $('#status').textContent = 'End of demo'; ear.i = 0; } } });
   wave.source = seam.source = () => { ear?.sample?.(); return ear?.bands ? ear : { level: 0 }; };
   show('live');
   setPhase('live');
-  $('#hush').textContent = 'Eight friends order dinner, each in their own language.';
+  $('#hush').textContent = 'Nine friends order dinner, each in their own language.';
   ear.start();
 });
 $('#toggle').addEventListener('click', toggle);
@@ -483,13 +751,14 @@ document.addEventListener('visibilitychange', () => {
   if (!['live', 'connecting', 'reconnecting'].includes(phase) || talk?.demo) return;
   stayAwake();
   ear?.nudge?.();
+  retryLost();
   setTimeout(() => { if (mic && !mic.alive) regain(); }, 400);
 });
-addEventListener('online', () => ear?.nudge?.());
+addEventListener('online', () => { ear?.nudge?.(); retryLost(); });
 
 /* ---------- face to face ---------- */
 
-const HELLO = { en: 'You can speak now', zh: '您可以讲话了', yue: '可以講嘢喇', fr: 'Vous pouvez parler', es: 'Ya puede hablar', id: 'Silakan bicara', ko: '이제 말씀하세요', ja: 'どうぞお話しください' };
+const HELLO = { en: 'You can speak now', zh: '您可以讲话了', yue: '可以講嘢喇', fr: 'Vous pouvez parler', es: 'Ya puede hablar', id: 'Silakan bicara', ko: '이제 말씀하세요', ja: 'どうぞお話しください', th: 'พูดได้เลย' };
 const halves = [$('.far'), $('.near')];
 for (const [i, half] of halves.entries()) {
   const select = $('select', half);
@@ -498,6 +767,7 @@ for (const [i, half] of halves.entries()) {
     const pair = [...settings.pair];
     if (pair[1 - i] === select.value) pair[1 - i] = pair[i];
     pair[i] = select.value;
+    talk.pairChosen = true;
     setPair(pair);
   });
 }
@@ -512,15 +782,20 @@ function setPair(pair) {
   save();
   drawFace();
 }
-$('#openFace').addEventListener('click', () => {
+function openFace() {
   const [far, near] = settings.pair || [];
   const mine = near && settings.targets.includes(near) ? near : settings.targets[0];
   const heard = talk.entries.map((e) => e.lang).reverse().find((l) => BY_ID[l] && l !== mine);
   const theirs = far && far !== mine && settings.targets.includes(far) ? far : settings.targets.find((l) => l !== mine) || heard || (mine === 'en' ? 'zh' : 'en');
   show('face');
+  drawAloud();
   setPair([theirs, mine]);
-});
-$('#closeFace').addEventListener('click', () => { show('live'); talk.entries.forEach(draw); });
+}
+$('#openFace').addEventListener('click', openFace);
+const drawFlip = () => views.face.classList.toggle('beside', !settings.flip);
+$('#flip').addEventListener('click', () => { settings.flip = !settings.flip; save(); drawFlip(); drawFace(); });
+drawFlip();
+$('#closeFace').addEventListener('click', () => { hush(); show('live'); talk.entries.forEach(draw); });
 
 function drawFace() {
   if (views.face.hidden || !talk) return;
@@ -559,8 +834,8 @@ function keep(now = false) {
   clearTimeout(keepTimer);
   if (!talk || talk.demo || !talk.entries.some((e) => e.done)) return;
   const data = {
-    id: talk.id, at: talk.at, targets: talk.targets,
-    entries: talk.entries.filter((e) => e.done).map((e) => ({ at: e.at, lang: e.lang, text: e.done, t: Object.fromEntries(Object.entries(e.t).filter(([, v]) => v.rev === e.finalRev).map(([k, v]) => [k, v.text])) })),
+    id: talk.id, at: talk.at, targets: talk.targets, recap: talk.recap,
+    entries: talk.entries.filter((e) => e.done).map((e) => ({ at: e.at, lang: e.lang, text: e.done, ...(e.fix && { wrote: e.wrote, fix: e.fix }), ...(e.odd && { odd: true }), ...(e.caution && { caution: true }), ...(e.checked && { checked: true }), t: Object.fromEntries(Object.entries(e.t).filter(([, v]) => v.rev === e.finalRev).map(([k, v]) => [k, v.text])) })),
   };
   const write = () => saveTalk(data).catch(() => toast('This device has no room to save the conversation. Share it to keep a copy.'));
   if (now) return write();
@@ -573,8 +848,8 @@ async function drawTalks() {
   list.replaceChildren(...all.map((t) => {
     const li = make('li', '', `<button class="open"><span></span><small></small></button><button class="icon" aria-label="Delete">${icon('trash')}</button>`);
     const [open, bin] = li.children;
-    open.children[0].textContent = t.entries[0].text;
-    open.children[0].lang = BY_ID[t.entries[0].lang]?.tag || '';
+    open.children[0].textContent = t.recap?.title || t.entries[0].text;
+    open.children[0].lang = BY_ID[t.recap?.lang || t.entries[0].lang]?.tag || '';
     open.children[1].textContent = `${new Date(t.at).toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock(t.at)} · ${t.entries.length} ${t.entries.length === 1 ? 'line' : 'lines'}`;
     open.addEventListener('click', () => { $('#talks').close(); read(t.id); });
     bin.addEventListener('click', async () => {
@@ -598,20 +873,22 @@ async function read(id) {
   const data = await getTalk(id);
   if (!data) return;
   newTalk();
-  talk = { ...talk, id: data.id, at: data.at, targets: data.targets };
-  talk.entries = data.entries.map((e, i) => ({ id: i, at: e.at, lang: e.lang, sure: true, done: e.text, live: '', heard: 0, rev: 1, finalRev: 1, shown: 1, lost: false,
+  talk = { ...talk, id: data.id, at: data.at, targets: data.targets, recap: data.recap || null };
+  talk.entries = data.entries.map((e, i) => newEntry({ id: i, at: e.at, lang: e.lang, sure: true, done: e.text, rev: 1, finalRev: 1, shown: 1, wrote: e.wrote || '', fix: e.fix || '', odd: !!e.odd, caution: !!e.caution, checked: !!e.checked,
     t: Object.fromEntries(Object.entries(e.t).map(([k, v]) => [k, { text: v, rev: 1 }])) }));
   translator = null;
   following = false;
   setPhase('ended');
   show('live');
   talk.entries.forEach(draw);
+  drawRecap();
   scroll.scrollTop = 0;
 }
 
 function asText() {
   const head = `Octave, ${new Date(talk.at).toLocaleDateString([], { year: 'numeric', month: 'long', day: 'numeric' })}, ${clock(talk.at)}`;
-  return [head, ...talk.entries.filter((e) => e.done).map((e) => [
+  const top = talk.recap ? [[talk.recap.title, ...talk.recap.points.map((x) => `• ${x}`)].join('\n')] : [];
+  return [head, ...top, ...talk.entries.filter((e) => e.done).map((e) => [
     `${clock(e.at)}  ${BY_ID[e.lang]?.name || otherName(e.lang || 'und')}: ${e.done}`,
     ...talk.targets.filter((id) => id !== e.lang && e.t[id]).map((id) => `  ${BY_ID[id].name}: ${e.t[id].text}`),
   ].join('\n'))].join('\n\n');
@@ -649,12 +926,13 @@ $('#saveKey').addEventListener('click', async () => {
   button.disabled = false;
   if (result !== 'ok') { openSetup(result === 'network' ? 'Can’t reach Google to check the key. Check your connection and try again.' : PROBLEM[result] || PROBLEM.key); return; }
   settings.key = key;
+  settings.neon = '';
   save();
   $('#key').value = '';
   $('#setup').close();
   navigator.storage?.persist?.().catch(() => {});
   if (!talk) return begin();
-  startTranslator();
+  startEngine();
   ear?.close?.();
   ear = null;
   talk.entries.forEach((e) => { e.lost = false; draw(e); request(e); });
@@ -667,6 +945,10 @@ function drawSettings() {
   document.documentElement.style.setProperty('--size', settings.size);
   for (const b of $$('.sizes button')) b.setAttribute('aria-checked', Number(b.dataset.size) === settings.size);
   $('#early').checked = settings.early;
+  $('#best').checked = settings.best;
+  $('#bestState').textContent = settings.neon === 'yes' ? 'Reads the hard lines and the finished conversation. About a cent each time.' : 'Reads the hard lines. Google includes it with paid keys only; until then Octave uses the free models.';
+  $('#words').value = settings.words.join(', ');
+  $('#version').textContent = `Version ${VERSION}`;
   $('#keyState').textContent = settings.key ? `Saved, ends in ${settings.key.slice(-4)}` : 'Not added yet';
   $('#changeKey').textContent = settings.key ? 'Remove' : 'Add';
   const row = $('#installRow');
@@ -675,9 +957,15 @@ function drawSettings() {
   $('#install').hidden = row.hidden;
 }
 $('.sizes').addEventListener('click', (e) => { const s = Number(e.target.dataset.size); if (s) { settings.size = s; save(); drawSettings(); } });
+$('#best').addEventListener('change', (e) => { settings.best = e.target.checked; save(); });
+$('#words').addEventListener('change', (e) => {
+  settings.words = [...new Set(e.target.value.split(/[,，、;\n]+/).map((w) => w.trim()).filter((w) => w && w.length < 60))].slice(0, 100);
+  save();
+  drawSettings();
+});
 $('#early').addEventListener('change', (e) => { settings.early = e.target.checked; save(); });
 $('#changeKey').addEventListener('click', () => {
-  if (settings.key) { settings.key = ''; save(); drawSettings(); return; }
+  if (settings.key) { settings.key = ''; settings.neon = ''; save(); drawSettings(); return; }
   $('#settings').close();
   openSetup();
 });
@@ -701,4 +989,39 @@ drawTargets();
 drawSettings();
 show('home');
 settings.targets.forEach((id, n) => setTimeout(() => pickerStrings.pluck(LANGUAGES.findIndex((l) => l.id === id)), 350 + n * 160));
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+
+/* ---------- updating ---------- */
+
+let registration = null;
+let fresh = false; // a newer version is ready
+let lookedAt = 0;
+/** Change over to it, but never in the middle of something. */
+function renew() {
+  if (!fresh || phase !== 'idle' || document.querySelector('dialog[open]')) return;
+  fresh = false;
+  try { sessionStorage['octave.updated'] = 1; } catch { /* private browsing */ }
+  location.reload();
+}
+async function look() {
+  lookedAt = Date.now();
+  await registration?.update().catch(() => {});
+}
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had) { fresh = true; renew(); } });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((it) => { registration = it; lookedAt = Date.now(); }).catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lookedAt > 10 * 60_000) look(); });
+}
+$('#update').addEventListener('click', async (e) => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  b.textContent = 'Checking…';
+  await look();
+  const coming = registration?.installing || registration?.waiting;
+  if (coming) await until(() => fresh, 20_000);
+  b.disabled = false;
+  b.textContent = 'Check';
+  if (fresh) return $('#settings').close();
+  toast(navigator.onLine === false ? 'You’re offline. Connect and try again.' : 'You have the latest version.', 3000);
+});
+try { if (sessionStorage['octave.updated']) { delete sessionStorage['octave.updated']; toast(`Octave is up to date: version ${VERSION}.`, 3500); } } catch { /* private browsing */ }

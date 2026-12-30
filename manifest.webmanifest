@@ -1,7 +1,7 @@
 {
   "name": "Octave",
   "short_name": "Octave",
-  "description": "Live conversation transcripts and translation in eight languages.",
+  "description": "Live conversation transcripts and translation in nine languages.",
   "id": "./",
   "start_url": "./",
   "scope": "./",

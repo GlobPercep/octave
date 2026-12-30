@@ -1,13 +1,28 @@
-// The microphone: 16 kHz pieces for the recogniser, loudness and eight bands for the strings.
-const BAND_EDGES = [90, 180, 300, 470, 720, 1100, 1700, 2700, 4800];
+// The microphone: 16 kHz pieces for the recogniser, and loudness in one band per string for the strings.
+const BAND_EDGES = [90, 170, 270, 410, 610, 900, 1330, 1980, 3000, 4800];
+export const BANDS = BAND_EDGES.length - 1;
+
+/** How loud a 16-bit piece is, 0 to 32767. */
+export const loudness = (samples) => { let sum = 0; for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i]; return Math.sqrt(sum / samples.length); };
+
+/** Is there so much background sound that words will be misheard? levels: the last ten seconds or so, one per piece. */
+export function tooNoisy(levels) {
+  if (levels.length < 90) return false;
+  const sorted = [...levels].sort((a, b) => a - b);
+  const quiet = sorted[Math.floor(sorted.length * 0.12)], loud = sorted[Math.floor(sorted.length * 0.9)];
+  return loud > 500 && quiet > loud * 0.19;
+}
 
 export class Mic {
+  /** onChunk(buffer, level), onLost(why): 'stopped' or 'silent' */
   constructor({ onChunk, onLost }) {
     this.onChunk = onChunk;
     this.onLost = onLost;
+    this.levels = [];
+    this.zeros = 0;
     this.muted = false;
     this.level = 0;
-    this.bands = new Float32Array(8);
+    this.bands = new Float32Array(BANDS);
   }
 
   /** Call from a tap: iOS only starts audio from one. */
@@ -43,7 +58,11 @@ export class Mic {
     const node = new AudioWorkletNode(ctx, 'pcm-worklet', { numberOfInputs: 1, numberOfOutputs: 1 });
     node.port.onmessage = ({ data }) => {
       if (this.run !== run) return;
-      this.onChunk(this.muted ? new ArrayBuffer(data.byteLength) : data);
+      this.lastAt = performance.now();
+      const level = loudness(new Int16Array(data));
+      this.zeros = level === 0 ? this.zeros + 1 : 0;
+      if (!this.muted) { this.levels.push(level); if (this.levels.length > 120) this.levels.shift(); }
+      this.onChunk(this.muted ? new ArrayBuffer(data.byteLength) : data, this.muted ? 0 : level);
     };
     // Safari only runs a worklet that leads to the speakers, so send it there silently.
     const silent = ctx.createGain();
@@ -51,10 +70,22 @@ export class Mic {
     source.connect(this.analyser);
     source.connect(node).connect(silent).connect(ctx.destination);
 
-    const lost = () => { if (this.run === run) this.onLost?.(); };
-    stream.getAudioTracks().forEach((t) => t.addEventListener('ended', lost));
+    const lost = (why = 'stopped') => { if (this.run === run) this.onLost?.(why); };
+    for (const t of stream.getAudioTracks()) {
+      t.addEventListener('ended', () => lost());
+      // After a phone call iOS can hand the microphone back without a word. Take it again.
+      t.addEventListener('unmute', () => { if (ctx.state !== 'running') ctx.resume().catch(() => lost()); });
+    }
+    // And it can stop without telling anyone.
+    this.lastAt = performance.now();
+    this.watch = setInterval(() => {
+      // iOS may hold the microphone while Octave reads aloud. That is not a fault.
+      if (document.hidden || this.muted) { this.lastAt = performance.now(); this.zeros = 0; return; }
+      if (performance.now() - this.lastAt > 3500) { this.lastAt = performance.now(); lost(); }
+      else if (this.zeros > 70) { this.zeros = 0; lost('silent'); }
+    }, 1000);
     ctx.addEventListener('statechange', () => {
-      if (this.run === run && ctx.state !== 'running' && ctx.state !== 'closed' && !document.hidden) ctx.resume().catch(lost);
+      if (this.run === run && ctx.state !== 'running' && ctx.state !== 'closed' && !document.hidden) ctx.resume().catch(() => lost());
     });
   }
 
@@ -69,7 +100,7 @@ export class Mic {
     this.analyser.getByteFrequencyData(this.freq);
     const hz = this.ctx.sampleRate / this.analyser.fftSize;
     let sum = 0;
-    for (let b = 0; b < 8; b++) {
+    for (let b = 0; b < BANDS; b++) {
       const from = Math.max(1, Math.floor(BAND_EDGES[b] / hz));
       const to = Math.max(from + 1, Math.floor(BAND_EDGES[b + 1] / hz));
       let peak = 0;
@@ -82,8 +113,12 @@ export class Mic {
     this.level += (now - this.level) * (now > this.level ? 0.5 : 0.12);
   }
 
+  /** Background sound is drowning the voices. */
+  get noisy() { return tooNoisy(this.levels); }
+
   stop() {
     this.run = null;
+    clearInterval(this.watch);
     this.stream?.getTracks().forEach((t) => t.stop());
     this.ctx?.close().catch(() => {});
     this.stream = this.ctx = this.analyser = null;

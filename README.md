@@ -4,7 +4,7 @@ Live conversation transcripts and translation for your phone and iPad. Octave he
 
 **Open and install: https://globpercep.github.io/octave/**
 
-English · 普通话 · 廣東話 · Français · Español · Bahasa Indonesia · 한국어 · 日本語
+English · 普通话 · 廣東話 · Français · Español · Bahasa Indonesia · 한국어 · 日本語 · ไทย
 
 ## Put it on your phone or iPad
 
@@ -16,15 +16,18 @@ English · 普通话 · 廣東話 · Français · Español · Bahasa Indonesia �
 
 ## What it does
 
-- **Transcript:** words appear as they are spoken, with translations underneath. Tap the speaker to hear a line.
-- **Face to face:** splits the screen so that the person opposite reads their language the right way up.
-- **Saved conversations:** kept on the device. Share one as text from the top right.
-- **Text size** and drafts while someone is still talking are in Settings.
+- **Transcript:** words appear as they are spoken, with translations underneath. Tap a translation to show it full screen, tap the original words to fix them.
+- **Reads everything twice:** a quick translation at once, then a second reader that corrects misheard words, wrong numbers and wrong meanings. A green tick means a line has been read twice. A line that may be misheard says so.
+- **Face to face:** splits the screen so that the person opposite reads their language the right way up. The other side follows whoever speaks, and the speaker button reads each translation aloud.
+- **Names and words** (Settings): people, places and medicines to listen for, spelled your way.
+- **Afterwards:** a short summary of what was agreed. Conversations are kept on the device; carry on with one later, or share it as text.
+- **Updates itself** when you open it, never during a conversation. Settings shows the version.
 
 ## Good to know
 
 - It needs the internet to listen and translate.
 - Speech and text go from your device straight to Google's Gemini API; there is no other server. On a free key, Google may use them to improve its products. On a paid key it does not.
+- Several Gemini models share the work, so one that is slow, busy or out of allowance does not hold things up. With a paid key, Gemini 4 Neon reads the hard lines and the finished conversation. It costs more than the others; switch it off in Settings.
 - The key is stored only on your device. Never put one in this repository.
 - Free keys have a daily allowance, and Google does not offer the API everywhere. Hong Kong and mainland China are reported not to be covered.
 - Translation is automatic and can be wrong. Check anything that matters, such as medicine, money or contracts.
@@ -41,9 +44,12 @@ No build step: the files in this repository are the app.
 | File | What it is |
 | --- | --- |
 | `js/transcriber.js` | Live speech to text, reconnecting and renewing the connection |
-| `js/translator.js` | Translation, rate limits and reserve models |
+| `js/translator.js` | What the models are asked, the quick translation and the second reader |
+| `js/gemini.js` | Sharing the work between models, their limits, and asking another when one is slow |
+| `js/checks.js` | Checks that need no model: right language, same numbers, small corrections only |
+| `js/recap.js` | The summary |
 | `js/mic.js`, `js/pcm-worklet.js` | Microphone and conversion to 16 kHz |
-| `js/languages.js` | The eight languages, their colours and how each should be written |
+| `js/languages.js` | The nine languages, their colours and how each should be written |
 | `js/strings.js` | The moving strings |
 | `js/app.js` | Everything on screen |
 

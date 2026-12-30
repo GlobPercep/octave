@@ -1,4 +1,4 @@
-// Draws the app icon: eight strings swinging an octave up, which makes an 8. Needs Playwright.
+// Draws the app icon: the strings, one per language, swinging an octave up, which makes an 8. Needs Playwright.
 import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
 import { LANGUAGES } from '../js/languages.js';
@@ -16,7 +16,7 @@ const draw = ({ size, pad, hues }) => {
   g.lineWidth = size * 0.036;
   const top = size * pad, tall = size - 2 * top, wide = tall * 0.41;
   hues.forEach((hue, i) => {
-    const place = (i - 3.5) / 3.5;
+    const place = (i - (hues.length - 1) / 2) / ((hues.length - 1) / 2);
     g.beginPath();
     for (let s = 0; s <= 160; s++) {
       const u = s / 160;

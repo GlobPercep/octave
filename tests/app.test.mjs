@@ -2,7 +2,12 @@
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '../tools/serve.mjs';
 
 const require = createRequire(import.meta.url);
@@ -16,15 +21,16 @@ before(async () => {
 });
 after(async () => { await browser?.close(); site?.server.close(); });
 
-const SAY = { zh: '普通话译文', yue: '廣東話譯文', en: 'English translation', fr: 'Traduction française', es: 'Traducción', id: 'Terjemahan', ko: '번역문', ja: '翻訳文' };
+const SAY = { zh: '普通话译文', yue: '廣東話譯文', en: 'English translation', fr: 'Traduction française', es: 'Traducción', id: 'Terjemahan', ko: '번역문', ja: '翻訳文', th: 'คำแปล' };
 
-async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, permissions = ['microphone'], translate, setup } = {}) {
+async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, settings, permissions = ['microphone'], translate, review, recap, setup } = {}) {
   const context = await browser.newContext({ viewport: size, permissions, locale: 'en-US' });
+  context.setDefaultTimeout(12000);
   const page = await context.newPage();
-  const google = { sockets: [], texts: [], errors: [] };
+  const google = { sockets: [], texts: [], reviews: [], recaps: [], errors: [] };
   page.on('pageerror', (e) => google.errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) google.errors.push(m.text()); });
-  if (key) await page.addInitScript(([k, t]) => { if (!localStorage['octave.settings']) localStorage['octave.settings'] = JSON.stringify({ key: k, ...(t && { targets: t }) }); }, [key, targets]);
+  if (key) await page.addInitScript(([k, t, more]) => { if (!localStorage['octave.settings']) localStorage['octave.settings'] = JSON.stringify({ key: k, ...(t && { targets: t }), ...more }); }, [key, targets, settings]);
   await page.addInitScript(() => { navigator.share = async (d) => { window.shared = d; }; });
   await page.routeWebSocket(/generativelanguage/, (ws) => {
     const s = { ws, audio: 0, bytes: 0, ended: 0, open: true, say: (text, code) => ws.send(JSON.stringify({ serverContent: { inputTranscription: { text, languageCode: code } } })), hear: (text) => ws.send(JSON.stringify({ serverContent: { interimInputTranscription: { text } } })) };
@@ -46,12 +52,18 @@ async function open({ key = 'good-key-1234', size = { width: 390, height: 844 },
       return route.fulfill({ status: ok ? 200 : 400, headers, json: ok ? { models: [] } : { error: { status: 'INVALID_ARGUMENT', message: 'API key not valid. Please pass a valid API key.' } } });
     }
     const body = request.postDataJSON();
+    const reply = (value) => route.fulfill({ headers, json: { candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }] } });
+    const asked = body.generationConfig.responseSchema.properties;
+    body.model = request.url().match(/models\/([^:]+):/)[1];
+    if (body.model === 'gemini-4-neon') return route.fulfill({ status: 429, headers, json: { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded, limit: 0, model: gemini-4-neon', details: [{ violations: [{ quotaId: 'GenerateContentInputTokensPerModelPerDay-FreeTier' }] }] } } });
+    if (asked.points) { google.recaps.push(body); return reply(recap || { title: 'A short talk', points: ['Meet at nine.'] }); }
+    if (!asked.lines.items.properties.sense) { google.reviews.push(body); return reply({ lines: review?.(body) || [] }); }
     google.texts.push(body);
     if (translate) { const r = translate(body, google.texts.length); if (r) return route.fulfill({ headers, ...r }); }
-    const fields = body.generationConfig.responseSchema.properties.lines.items.required.slice(2);
+    const fields = body.generationConfig.responseSchema.properties.lines.items.required.slice(5);
     const count = body.contents[0].parts[0].text.split('Translate:\n')[1].split('\n').length;
     const lines = Array.from({ length: count }, (_, i) => ({ n: i + 1, from: 'en', ...Object.fromEntries(fields.map((f) => [f, SAY[f]])) }));
-    return route.fulfill({ headers, json: { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines }) }] } }] } });
+    return reply({ lines });
   });
   await page.goto(site.url);
   const heard = async (n = 0) => { const end = Date.now() + 8000; while (!(google.sockets[n]?.audio > 3)) { if (Date.now() > end) throw new Error('No sound reached the service'); await page.waitForTimeout(40); } return google.sockets[n]; };
@@ -115,6 +127,7 @@ test('a conversation: two languages, a sentence cut by a breath, a new language,
   await page.click('#end');
   await page.waitForSelector('#live.reading');
   assert.ok(s.ended >= 1 && !s.open, 'the last sentence is finished before hanging up');
+  assert.equal(await page.locator('#recap').innerText(), '', 'two lines need no summary');
   await page.click('#back');
   await page.reload();
   await page.click('#openTalks');
@@ -214,19 +227,21 @@ test('once opened, it opens again without a connection', async () => {
   await page.waitForFunction(async () => (await navigator.serviceWorker.ready).active?.state === 'activated');
   await context.setOffline(true);
   await page.reload();
-  assert.equal(await page.locator('.pick').count(), 8);
+  assert.equal(await page.locator('.pick').count(), 9);
   await done();
 });
 
 test('nothing spills over, at any size and with the largest text', async () => {
   await Promise.all([{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 820, height: 1180 }, { width: 1366, height: 1024 }].map(async (size) => {
     const { page, done } = await open({ size, key: '' });
-    await page.evaluate(() => { localStorage['octave.settings'] = JSON.stringify({ size: 1.55, targets: ['en', 'zh', 'yue', 'fr', 'es', 'id', 'ko', 'ja'] }); });
+    await page.evaluate(() => { localStorage['octave.settings'] = JSON.stringify({ size: 1.55, targets: ['en', 'zh', 'yue', 'fr', 'es', 'id', 'ko', 'ja', 'th'] }); });
     await page.reload();
     const wide = () => page.evaluate(() => [...document.querySelectorAll('*')].filter((e) => e.checkVisibility() && !e.closest('.bloom, svg') && e.getBoundingClientRect().right > innerWidth + 1).map((e) => e.className || e.tagName));
     assert.deepEqual(await wide(), [], `home ${size.width}`);
-    const cta = await page.locator('#start').boundingBox();
-    assert.ok(cta.y + cta.height <= size.height, `start button on screen ${size.width}x${size.height}`);
+    for (const id of ['#start', '#startFace']) {
+      const b = await page.locator(id).boundingBox();
+      assert.ok(b.y + b.height <= size.height, `${id} on screen ${size.width}x${size.height}`);
+    }
     await page.click('#openSettings');
     assert.deepEqual(await wide(), [], `settings ${size.width}`);
     await page.click('#settings .shut');
@@ -236,8 +251,195 @@ test('nothing spills over, at any size and with the largest text', async () => {
     await page.click('#demo');
     await page.waitForSelector('.into:not(.wait)');
     assert.deepEqual(await wide(), [], `live ${size.width}`);
+    await page.click('.into:not(.wait) .text');
+    assert.deepEqual(await wide(), [], `full screen ${size.width}`);
+    const p = await page.evaluate(() => { const b = document.querySelector('#big p'); return [b.scrollHeight, b.clientHeight]; });
+    assert.ok(p[0] <= p[1] + 1, `full screen fits ${size.width}x${size.height}: ${p}`);
     await done();
   }));
 });
 
+test('a misheard word is put right, and a wrong translation is corrected a moment later', async () => {
+  const { page, google, heard, done } = await open({
+    targets: ['en', 'zh'], settings: { words: ['Priyanka'] },
+    translate: (b, n) => ({ json: { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines: [n === 1 ? { n: 1, from: 'th', misheard: 'กู้', meant: 'กุ้ง', sense: 'clear', en: 'One shrimp fried rice, 1,200 baht.', zh: '一份虾仁炒饭，12,000泰铢。' } : { n: 1, from: 'en', misheard: '', meant: '', sense: 'nonsense', zh: '紫色在下面跑。' }] }) }] } }] } }),
+    review: (b) => (/12,000/.test(b.contents[0].parts[0].text) ? [{ n: 1, misheard: '', meant: '', en: 'One shrimp fried rice, 1,200 baht.', zh: '一份虾仁炒饭，1,200泰铢。' }] : []),
+  });
+  await page.click('#start');
+  const s = await heard();
+  assert.deepEqual(s.setup.inputAudioTranscription.customVocabulary, ['Priyanka']);
+  s.say('ข้าวผัดกู้จานนึง 1200 บาท', 'th-TH');
+  await page.waitForFunction(() => document.querySelector('.said .text')?.textContent === 'ข้าวผัดกุ้งจานนึง 1200 บาท');
+  await page.waitForSelector('.remark:text("Corrected from “กู้”")');
+  await page.waitForFunction(() => document.querySelectorAll('.into .text')[1]?.textContent === '一份虾仁炒饭，1,200泰铢。');
+  await page.waitForSelector('.tick:not([hidden])');
+  assert.match(google.reviews[0].systemInstruction.parts[0].text, /1200 became 12000/);
+  s.say('The purple runs under why.', 'en-US');
+  await page.waitForSelector('.remark.warn:text("may be misheard")');
+  assert.equal(await page.locator('.tick:not([hidden])').count(), 1, 'no tick on a doubtful line');
+  await done();
+});
+
+test('tap a translation to show it full screen, tap the words to fix them', async () => {
+  const { page, google, heard, done } = await open({ targets: ['en', 'zh'] });
+  await page.click('#start');
+  const s = await heard();
+  s.say('We arrive on the fifteenth.', 'en-US');
+  await page.waitForSelector(`.into .text:text("${SAY.zh}")`);
+  await page.click('.into .text');
+  assert.equal(await page.textContent('#big p'), SAY.zh);
+  await page.click('#big .turn-round');
+  assert.ok(await page.evaluate(() => document.querySelector('#big').classList.contains('turned')));
+  await page.click('#big .shut');
+  await page.click('.said .text');
+  await page.fill('#fixText', 'We arrive on the fiftieth.');
+  await page.click('#saveFix');
+  await page.waitForFunction(() => document.querySelector('.said .text').textContent === 'We arrive on the fiftieth.');
+  await page.waitForFunction(() => !document.querySelector('.wait, .early'));
+  assert.match(google.texts.at(-1).contents[0].parts[0].text, /fiftieth/);
+  await done();
+});
+
+test('face to face from the start: the other side follows whoever speaks, and is read aloud when asked', async () => {
+  const { page, heard, done } = await open({ targets: ['en', 'zh'] });
+  await page.evaluate(() => {
+    window.said = [];
+    speechSynthesis.getVoices = () => ['en-US', 'th-TH', 'zh-CN'].map((lang) => ({ lang, localService: true, default: true }));
+    window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+    speechSynthesis.speak = (u) => { if (u.text.trim()) window.said.push([u.lang, u.text]); setTimeout(() => u.onend?.(), 80); };
+  });
+  await page.click('#startFace');
+  const s = await heard();
+  await page.click('#aloud');
+  s.say('ห้องน้ำอยู่ที่ไหนครับ', 'th-TH');
+  await page.waitForFunction(() => document.querySelector('.far .words').textContent === 'ห้องน้ำอยู่ที่ไหนครับ');
+  await page.waitForFunction(() => window.said.length === 1);
+  s.say('Upstairs, on the left.', 'en-US');
+  await page.waitForFunction((t) => document.querySelector('.far .words').textContent.includes(t), SAY.th);
+  await page.waitForFunction(() => window.said.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.said), [['en-US', SAY.en], ['th-TH', SAY.th]]);
+  await page.selectOption('.far select', 'zh');
+  s.say('ขอบคุณมากครับ', 'th-TH');
+  await page.waitForFunction((t) => document.querySelector('.near .words').textContent.includes(t), SAY.en);
+  assert.equal(await page.inputValue('.far select'), 'zh', 'a language chosen by hand stays');
+  await page.click('#flip');
+  assert.ok(await page.evaluate(() => document.querySelector('#face').classList.contains('beside')));
+  await done();
+});
+
+test('afterwards: a summary, a name for the conversation, and carrying on', async () => {
+  const { page, google, heard, done } = await open({ targets: ['en', 'zh'], recap: { title: 'Dinner plans', points: ['The Thai speaker is allergic to peanuts.'] } });
+  await page.click('#start');
+  const s = await heard();
+  for (const t of ['Shall we eat at seven?', 'I booked a table.', 'See you there.']) { s.say(t, 'en-US'); await page.waitForTimeout(60); }
+  await page.waitForFunction(() => document.querySelectorAll('.into:not(.wait)').length >= 3);
+  await page.click('#end');
+  await page.waitForSelector('.card h2:text("Dinner plans")');
+  assert.ok(google.reviews.length >= 1, 'the last lines were read twice first');
+  await page.click('#carryOn');
+  const again = await heard(1);
+  again.say('One more thing.', 'en-US');
+  await page.waitForSelector('.turn >> nth=3');
+  await page.click('#end');
+  await page.waitForSelector('.card');
+  await page.click('#back');
+  await page.click('#openTalks');
+  await page.waitForSelector('.list .open');
+  assert.equal(await page.locator('.list .open').count(), 1, 'still one conversation');
+  assert.equal(await page.locator('.list .open span').innerText(), 'Dinner plans');
+  await page.click('.list .open');
+  await page.click('#share');
+  assert.match(await page.evaluate(() => window.shared.text), /Dinner plans\n• The Thai speaker is allergic to peanuts\./);
+  await done();
+});
+
+test('lines that failed without a connection are translated when it returns', async () => {
+  let off = true;
+  const { page, heard, done } = await open({ targets: ['en', 'zh'], translate: () => off && { status: 503, json: { error: { message: 'busy' } } } });
+  await page.click('#start');
+  (await heard()).say('Is the bridge open today?', 'en-US');
+  await page.waitForSelector('.lost', { timeout: 25000 });
+  off = false;
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await page.waitForSelector(`.into .text:text("${SAY.zh}")`);
+  await done();
+});
+
+test('a silent or stopped microphone is started again by itself', async () => {
+  const { page, heard, done } = await open();
+  await page.evaluate(() => { const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); window.opened = []; navigator.mediaDevices.getUserMedia = async (c) => { const m = await real(c); window.opened.push(m); return m; }; });
+  await page.click('#start');
+  const s = await heard();
+  await page.evaluate(() => { const [t] = window.opened[0].getAudioTracks(); t.stop(); t.dispatchEvent(new Event('ended')); });
+  await page.waitForFunction(() => window.opened.length === 2);
+  const n = s.audio;
+  await page.waitForTimeout(700);
+  assert.ok(s.audio > n + 2, 'sound flows again');
+  assert.equal(await page.textContent('#status'), 'Listening');
+  await done();
+});
+
+});
+
+/* ---------- updating an installed copy ---------- */
+
+describe('updating', { concurrency: 2 }, () => {
+  // Serves one folder first and another later, from the same address, as a new release does.
+  const release = async (first) => {
+    let root = first;
+    const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png', woff2: 'font/woff2', webmanifest: 'application/manifest+json' };
+    const server = createServer((req, res) => {
+      const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
+      try { res.writeHead(200, { 'content-type': types[path.split('.').pop()] || 'text/plain' }).end(readFileSync(join(root, path))); } catch { res.writeHead(404).end(); }
+    });
+    await new Promise((go) => server.listen(0, '127.0.0.1', go));
+    return { url: `http://localhost:${server.address().port}/`, ship: (next) => { root = next; }, close: () => server.close() };
+  };
+  const now = fileURLToPath(new URL('../', import.meta.url));
+  const copy = (edit) => { const to = mkdtempSync(join(tmpdir(), 'octave-')); cpSync(now, to, { recursive: true, filter: (f) => !/\.git$|node_modules/.test(f) }); edit?.(to); return to; };
+  const ready = (page) => page.waitForFunction(async () => (await navigator.serviceWorker.ready).active?.state === 'activated');
+
+  test('version 1, as installed in December 2026, turns into this one when it is opened, and keeps the key', async (t) => {
+    const old = mkdtempSync(join(tmpdir(), 'octave-'));
+    try { execSync(`git -C "${now}" archive 3eeca4b | tar -x -C "${old}"`, { stdio: 'pipe' }); } catch { return t.skip('needs the full git history'); }
+    const site = await release(old);
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(site.url);
+    await ready(page);
+    assert.equal(await page.locator('.pick').count(), 8);
+    await page.evaluate(() => { localStorage['octave.settings'] = JSON.stringify({ key: 'good-key', targets: ['en', 'ko'] }); });
+    await page.close();
+    site.ship(now);
+    const again = await context.newPage();
+    await again.goto(site.url);
+    await again.waitForFunction(() => document.querySelectorAll('.pick').length === 9, null, { timeout: 10000 });
+    assert.deepEqual(await again.evaluate(() => { const s = JSON.parse(localStorage['octave.settings']); return [s.key, s.targets]; }), ['good-key', ['en', 'ko']]);
+    await context.setOffline(true);
+    await again.reload();
+    assert.equal(await again.locator('.pick').count(), 9);
+    await context.close();
+    site.close();
+  });
+
+  test('later versions come in by themselves, but not during a conversation', async () => {
+    const site = await release(copy());
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(site.url);
+    await ready(page);
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    await page.reload();
+    await page.click('#demo');
+    await page.waitForSelector('.turn');
+    site.ship(copy((to) => { const f = join(to, 'index.html'); writeFileSync(f, readFileSync(f, 'utf8').replace('Translate into</h1>', 'Newer</h1>')); execSync(`node "${join(to, 'tools/stamp.mjs')}"`); }));
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    await page.waitForTimeout(1500);
+    assert.ok(await page.locator('.turn').count(), 'the conversation goes on');
+    await page.click('#end');
+    await page.waitForSelector('h1:text("Newer")');
+    await page.waitForSelector('#toast:text("up to date")');
+    await context.close();
+    site.close();
+  });
 });

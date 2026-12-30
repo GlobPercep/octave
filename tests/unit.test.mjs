@@ -4,7 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { LANGUAGES, ORDER, detect, fromCode, guessLanguage, joinText } from '../js/languages.js';
 import { Transcriber, SPEECH_MODELS, classify } from '../js/transcriber.js';
-import { Translator, TEXT_MODELS, buildRequest, readLimit, readResponse, checkKey } from '../js/translator.js';
+import { Gemini, FAST, CAREFUL, HARD, NEON, checkKey, readLimit, untilReset } from '../js/gemini.js';
+import { Translator, Reviewer, buildRequest, readRows } from '../js/translator.js';
+import { correct, numberTrouble, numbersIn, wrongLanguage } from '../js/checks.js';
+import { buildRecap } from '../js/recap.js';
+import { tooNoisy } from '../js/mic.js';
 import { DEMO } from '../js/demo.js';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -12,7 +16,7 @@ const until = async (f, ms = 3000) => { const end = Date.now() + ms; while (!f()
 
 /* ---------- languages ---------- */
 
-test('codes from the recogniser map to the eight languages', () => {
+test('codes from the recogniser map to the nine languages', () => {
   const pairs = { 'en-GB': 'en', 'cmn-Hans-CN': 'zh', 'zh-CN': 'zh', zh: 'zh', 'yue-Hant-HK': 'yue', yue: 'yue', 'zh-HK': 'yue', 'zh-TW': 'zh', 'fr-CA': 'fr', 'es-419': 'es', 'id-ID': 'id', in: 'id', 'ko-KR': 'ko', ja: 'ja', 'th-TH': 'th', und: null };
   for (const [code, id] of Object.entries(pairs)) assert.equal(fromCode(code), id, code);
 });
@@ -31,10 +35,15 @@ test('the demo has every line in every language', () => {
   for (const d of DEMO) assert.deepEqual(Object.keys(d.text).sort(), [...ORDER].sort());
 });
 
+test('Thai letters are Thai, whatever the label says', () => {
+  assert.deepEqual(detect('en-US', 'ขอบคุณ'), { lang: 'th', sure: true });
+});
+
 test('pieces of speech join with a space only where the script uses one', () => {
   assert.equal(joinText('How are', 'you'), 'How are you');
   assert.equal(joinText('你好，', '请坐'), '你好，请坐');
   assert.equal(joinText('안녕', '하세요'), '안녕 하세요');
+  assert.equal(joinText('ขอ', 'น้ำ'), 'ขอน้ำ');
   assert.equal(joinText('', 'a'), 'a');
 });
 
@@ -103,7 +112,7 @@ test('sets up the session, sends sound and reads interim and finished text', asy
   assert.match(s.url, /^wss:\/\/generativelanguage\.googleapis\.com\/ws\/.*v1beta.*BidiGenerateContent\?key=k$/);
   assert.equal(s.sent[0].setup.model, `models/${SPEECH_MODELS[0]}`);
   assert.deepEqual(s.sent[0].setup.generationConfig.responseModalities, ['TEXT']);
-  assert.equal(s.sent[0].setup.inputAudioTranscription.languageCodes.length, 8);
+  assert.equal(s.sent[0].setup.inputAudioTranscription.languageCodes.length, 9);
   assert.equal(s.audio.length, 2);
   assert.equal(s.audio[0].realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
   assert.equal(Buffer.from(s.audio[0].realtimeInput.audio.data, 'base64').length, 3200);
@@ -180,49 +189,209 @@ test('problems are told apart', () => {
   assert.equal(classify('Host generativelanguage.googleapis.com unreachable'), 'network');
 });
 
+test('a sentence cut off by a lost connection is heard again and stays one line', async () => {
+  const { t, log, sockets } = ear();
+  await until(() => log.state.includes('live'));
+  for (let i = 0; i < 40; i++) t.push(sound());
+  sockets[0].reply({ serverContent: { interimInputTranscription: { text: 'The train to' } } });
+  await until(() => log.interim.length === 1);
+  for (let i = 0; i < 10; i++) t.push(sound());
+  sockets[0].close(1006);
+  await until(() => sockets.length === 2 && sockets[1].audio.length > 0);
+  assert.equal(sockets[1].audio.length, 30, 'two seconds before the first word, and everything since');
+  assert.equal(log.final.length, 0);
+  sockets[1].reply({ serverContent: { inputTranscription: { text: 'The train to Osaka leaves at nine.', languageCode: 'en-US' } } });
+  await until(() => log.final.length === 1);
+  assert.equal(log.final[0][0], log.interim[0][0], 'same line');
+  t.close();
+  assert.equal(log.final.length, 1);
+});
+
+test('words cut off by a lost connection are kept if they are not heard again', async () => {
+  const { t, log, sockets } = ear();
+  await until(() => log.state.includes('live'));
+  sockets[0].reply({ serverContent: { interimInputTranscription: { text: 'Half a sentence' } } });
+  await until(() => log.interim.length === 1);
+  sockets[0].close(1006);
+  await until(() => sockets.length === 2);
+  t.close();
+  assert.deepEqual(log.final.map((f) => f[1]), ['Half a sentence']);
+});
+
+test('clear speech without an answer starts a new connection, once', async () => {
+  const { t, log, sockets } = ear();
+  await until(() => log.state.includes('live'));
+  for (let i = 0; i < 400; i++) t.push(sound(), 100);
+  assert.equal(sockets.length, 1, 'a quiet room is not a fault');
+  for (let i = 0; i < 125; i++) t.push(sound(), 3000);
+  await until(() => sockets.length === 2 && sockets[1].audio.length);
+  for (let i = 0; i < 300; i++) t.push(sound(), 3000);
+  await wait(30);
+  assert.equal(sockets.length, 2);
+  t.close();
+});
+
+test('taught names go to the recogniser, and are left out if it refuses them', async () => {
+  FakeSocket.all = [];
+  FakeSocket.onSend = (s, m) => { if (m.setup) m.setup.inputAudioTranscription.customVocabulary ? s.close(1007, 'Invalid value at setup.input_audio_transcription.custom_vocabulary') : s.reply({ setupComplete: {} }); };
+  const state = [];
+  const t = new Transcriber({ key: 'k', words: ['Priyanka'], Socket: FakeSocket, onState: (s) => state.push(s) });
+  t.start();
+  await until(() => state.includes('live'));
+  assert.deepEqual(FakeSocket.all.map((s) => s.sent[0].setup.inputAudioTranscription.customVocabulary), [['Priyanka'], undefined]);
+  assert.equal(FakeSocket.all[1].sent[0].setup.inputAudioTranscription.languageCodes.length, 9);
+  t.close();
+});
+
+test('background noise is told from a quiet room', () => {
+  const talk = (floor) => Array.from({ length: 100 }, (_, i) => (i % 5 === 0 ? floor : 3000));
+  assert.equal(tooNoisy(talk(60)), false);
+  assert.equal(tooNoisy(talk(1500)), true);
+  assert.equal(tooNoisy(talk(1500).slice(0, 40)), false, 'not before there is enough to go on');
+  assert.equal(tooNoisy(Array(100).fill(40)), false, 'nobody is talking');
+});
+
+/* ---------- checks without a model ---------- */
+
+test('text in the wrong language is noticed, names and short words are not', () => {
+  for (const { text } of DEMO) for (const id of ORDER) {
+    assert.equal(wrongLanguage(id, text[id]), false, `${id}: ${text[id]}`);
+    const other = id === 'yue' ? 'ko' : 'yue';
+    assert.equal(wrongLanguage(other, text[id]), true, `${id} as ${other}: ${text[id]}`);
+  }
+  assert.equal(wrongLanguage('yue', '他们说这个东西在哪里买的？我不知道。'), true, 'Putonghua is not Cantonese');
+  assert.equal(wrongLanguage('zh', '佢哋話呢樣嘢喺邊度買㗎？我唔知。'), true, 'Cantonese is not Putonghua');
+  assert.equal(wrongLanguage('ja', 'Priyanka'), true);
+  assert.equal(wrongLanguage('th', 'OK'), false);
+});
+
+test('numbers are read in every way they are written', () => {
+  assert.deepEqual(numbersIn('1,200 / 1.200 / 1 200 / 1200'), [1200, 1200, 1200, 1200]);
+  assert.deepEqual(numbersIn('15.50, 15,50'), [15.5, 15.5]);
+  assert.deepEqual(numbersIn('3万5000円, 1.5만, 150 ribu, ２０'), [35000, 15000, 150000, 20]);
+  assert.deepEqual(numbersIn('at 18:30 or 18h30'), [], 'clock times are left out');
+});
+
+test('a number that turned into another one is noticed, a different way of writing it is not', () => {
+  assert.equal(numberTrouble('ราคา 1200 บาท', '12,000バーツです'), '1200 became 12000');
+  assert.equal(numberTrouble('150 ribu', '150,000 rupiah'), '');
+  assert.equal(numberTrouble('It is 50 dollars', 'Cinquante dollars'), '');
+  assert.equal(numberTrouble('Room 1204 at 18:30', '1204号房，下午6:30'), '');
+  assert.equal(numberTrouble('Call 0912-345-678', '打 0912 345 678'), '');
+  assert.equal(numberTrouble('35,000 won', '3만 5천 원'), '');
+});
+
+test('only small corrections to words that are there are accepted', () => {
+  assert.equal(correct('ขอข้าวผัดกู้จานนึง', 'กู้', 'กุ้ง'), 'ขอข้าวผัดกุ้งจานนึง');
+  assert.equal(correct('We want a table for too.', 'too', 'two'), 'We want a table for two.');
+  assert.equal(correct('Hello there', 'goodbye', 'x'), null);
+  assert.equal(correct('Bananas have no kilsuki so trees cost more.', 'Bananas have no kilsuki so trees', 'Because there was no technology'), null);
+  assert.equal(correct('Fine.', '', 'x'), null);
+});
+
 /* ---------- translation ---------- */
 
 const answer = (lines) => ({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ lines }) }] } }] }) });
 const refusal = (status, error) => ({ ok: false, status, json: async () => ({ error }) });
+const perMinute = (n, wait = '30s') => ({ status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota', details: [{ violations: [{ quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', quotaValue: String(n) }] }, { retryDelay: wait }] });
+const perDay = { message: 'You exceeded your current quota, limit: 0', details: [{ violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] };
+const modelOf = (url) => url.match(/models\/([^:]+):/)[1];
+const never = (init) => new Promise((_, no) => init.signal.addEventListener('abort', () => no(new DOMException('x', 'AbortError'))));
 const job = (id, more = {}) => ({ id, rev: 1, text: `line ${id}`, from: 'en', targets: ['zh', 'yue'], context: [], final: true, ...more });
-function interpreter(fetch) {
+const countOf = (body) => body.contents[0].parts[0].text.split(/(?:Translate|Check):\n/)[1].split('\n').filter((l) => /^\d+\./.test(l)).length;
+function interpreter(fetch, words) {
   const log = { result: [], fail: [], error: [], calls: [] };
-  const t = new Translator({ key: 'secret', onResult: (r) => log.result.push(r), onFail: (id) => log.fail.push(id), onError: (k) => log.error.push(k),
-    fetch: async (url, init) => { const body = JSON.parse(init.body); const call = { url, init, body, count: body.contents[0].parts[0].text.split('Translate:\n')[1].split('\n').length }; log.calls.push(call); return fetch(call, log.calls.length); } });
-  return { t, log };
+  const gemini = new Gemini({ key: 'secret', fetch: async (url, init) => { const body = JSON.parse(init.body); const call = { url, init, body, model: modelOf(url), count: countOf(body) }; log.calls.push(call); return fetch(call, log.calls.length); } });
+  const t = new Translator({ gemini, words, onResult: (r) => log.result.push(r), onFail: (id) => log.fail.push(id), onError: (k) => log.error.push(k) });
+  return { t, log, gemini };
 }
-const good = (c) => answer(Array.from({ length: c.count }, (_, i) => ({ n: i + 1, from: 'en', zh: `中${i}`, yue: `粵${i}` })));
+const row = (i, more) => ({ n: i + 1, from: 'en', misheard: '', meant: '', sense: 'clear', zh: `中${i}`, yue: `粵${i}`, ...more });
+const good = (c) => answer(Array.from({ length: c.count }, (_, i) => row(i)));
 
 test('one request asks for every language and never puts the key in the address', async () => {
-  const { t, log } = interpreter(good);
+  const { t, log } = interpreter(good, () => ['Priyanka']);
   t.submit(job(1, { context: ['Korean: 안녕'] }));
   await until(() => log.result.length);
-  const [{ url, init, body }] = log.calls;
+  const [{ url, init, body, model }] = log.calls;
   assert.ok(!url.includes('secret') && init.headers['x-goog-api-key'] === 'secret');
-  assert.ok(url.includes(TEXT_MODELS[0]));
-  assert.deepEqual(body.generationConfig.responseSchema.properties.lines.items.required, ['n', 'from', 'zh', 'yue']);
+  assert.equal(model, FAST[0]);
+  assert.deepEqual(body.generationConfig.responseSchema.properties.lines.items.required, ['n', 'from', 'misheard', 'meant', 'sense', 'zh', 'yue']);
   assert.match(body.contents[0].parts[0].text, /안녕[\s\S]*Translate:\n1\. \(English\) line 1$/);
+  assert.match(body.systemInstruction.parts[0].text, /Priyanka/);
   assert.deepEqual(log.result[0].text, { zh: '中0', yue: '粵0' });
 });
 
-test('after a rate limit, waiting lines go out together', async () => {
-  const { t, log } = interpreter((c, n) => (n === 1 ? refusal(429, { status: 'RESOURCE_EXHAUSTED', message: 'quota', details: [{ retryDelay: '0.1s' }] }) : good(c)));
-  t.submit(job(1));
-  await until(() => t.holdUntil > 0);
-  t.holdUntil = Date.now() + 60;
-  for (let i = 2; i <= 5; i++) t.submit(job(i));
-  t.submit(job(9, { final: false }));
-  await until(() => log.result.length === 5);
-  assert.equal(log.calls.length, 2, 'five lines in one request, and no draft while limited');
-  assert.equal(t.roomForPreview, false);
-});
-
-test('when a daily allowance ends, the next model carries on', async () => {
-  const { t, log } = interpreter((c) => (c.url.includes(`${TEXT_MODELS[0]}:`) ? refusal(429, { message: 'quota', details: [{ violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] }) : good(c)));
+test('a model at its limit is passed over at once, and its limit is remembered', async () => {
+  const { t, log, gemini } = interpreter((c) => (c.model === FAST[0] ? refusal(429, perMinute(15)) : good(c)));
+  const at = Date.now();
   t.submit(job(1));
   await until(() => log.result.length === 1);
-  assert.ok(log.calls[1].url.includes(TEXT_MODELS[1]));
-  assert.deepEqual(readLimit({ error: { details: [{ retryDelay: '12.5s' }] } }), { wait: 12500, daily: false });
+  assert.ok(Date.now() - at < 300, 'no waiting');
+  assert.equal(log.calls[1].model, FAST[1]);
+  t.submit(job(2));
+  await until(() => log.result.length === 2);
+  assert.equal(log.calls[2].model, FAST[1], 'the full one is not asked again yet');
+  assert.equal(gemini.models.get(FAST[0]).perMinute, 15);
+});
+
+test('when a model dawdles the next one is asked, and the first answer wins', async () => {
+  const gemini = new Gemini({ key: 'k', fetch: (url, init) => (modelOf(url) === FAST[0] ? never(init) : Promise.resolve(answer([row(0)]))) });
+  const at = Date.now();
+  const rows = await gemini.ask(FAST, {}, (j) => readRows(j, 1), { hedge: 60 });
+  assert.equal(rows[0].zh, '中0');
+  assert.ok(Date.now() - at < 500);
+  assert.equal(gemini.free(FAST).at(-1), FAST[0], 'it goes to the back for a while');
+});
+
+test('an unreadable answer or a busy model leads to the next one', async () => {
+  const seen = [];
+  const gemini = new Gemini({ key: 'k', fetch: async (url) => { seen.push(modelOf(url)); return seen.length === 1 ? { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: '{"lines": [' }] } }] }) } : seen.length === 2 ? refusal(503, { message: 'high demand' }) : answer([row(0)]); } });
+  await gemini.ask(FAST, {}, (j) => readRows(j, 1));
+  assert.deepEqual(seen, FAST.slice(0, 3));
+});
+
+test('with every model at its limit, lines wait and then go out together', async () => {
+  let shut = true;
+  const { t, log } = interpreter((c) => (shut ? refusal(429, perMinute(0, '1.5s')) : good(c)));
+  t.submit(job(1));
+  await until(() => log.calls.length === FAST.length && t.holdUntil > Date.now());
+  shut = false;
+  for (let i = 2; i <= 5; i++) t.submit(job(i));
+  t.submit(job(9, { final: false }));
+  assert.equal(t.roomForPreview, false);
+  await until(() => log.result.length === 5, 4000);
+  assert.equal(log.calls.length, FAST.length + 1, 'five lines in one request, and no draft');
+  assert.deepEqual(log.error, []);
+});
+
+test('Neon is used where the key includes it, and skipped for the day where it does not', async () => {
+  const seen = [];
+  const make = (paid) => new Gemini({ key: 'k', fetch: async (url) => { const m = modelOf(url); seen.push(m); return m === NEON && !paid ? refusal(429, perDay) : answer([row(0)]); } });
+  const free = make(false);
+  await free.ask(HARD, {}, (j) => readRows(j, 1));
+  await free.ask(HARD, {}, (j) => readRows(j, 1));
+  assert.deepEqual(seen, [NEON, CAREFUL[0], CAREFUL[0]]);
+  assert.equal(free.access(NEON), 'no');
+  seen.length = 0;
+  const paid = make(true);
+  await paid.ask(HARD, {}, (j) => readRows(j, 1));
+  assert.deepEqual(seen, [NEON]);
+  assert.equal(paid.access(NEON), 'yes');
+  assert.ok(!FAST.includes(NEON) && !CAREFUL.includes(NEON), 'never for ordinary lines');
+});
+
+test('limits are read from the answer, and the day starts at midnight in California', () => {
+  assert.deepEqual(readLimit({ error: perMinute(5, '12.5s') }), { wait: 12500, daily: false, perMinute: 5 });
+  assert.equal(readLimit({ error: perDay }).daily, true);
+  assert.equal(untilReset(Date.UTC(2026, 11, 30, 7, 0, 0)), 61 * 60_000);
+});
+
+test('a field in the wrong language is asked for once more, the rest is shown at once', async () => {
+  const { t, log } = interpreter((c, n) => answer([row(0, n === 1 ? { zh: '佢哋話呢樣嘢喺邊度買㗎？' } : { zh: '他们说这个在哪儿买的？' })]));
+  t.submit(job(1));
+  await until(() => log.result.length === 2);
+  assert.deepEqual(log.result.map((r) => r.text), [{ yue: '粵0' }, { zh: '他们说这个在哪儿买的？' }]);
+  assert.match(log.calls[1].body.systemInstruction.parts[0].text, /Chinese \(Putonghua\) field was not in that language/);
 });
 
 test('a newer version of a line replaces the one still waiting', async () => {
@@ -237,21 +406,81 @@ test('a newer version of a line replaces the one still waiting', async () => {
   assert.match(log.calls[1].body.contents[0].parts[0].text, /newer/);
 });
 
-test('gives up on a line only after several tries', async () => {
-  const { t, log } = interpreter(() => { t.holdUntil = 0; return answer([]); });
+test('gives up on a line only after several tries, and a refused key stops at once', async () => {
+  const { t, log } = interpreter(() => { t.holdUntil = 0; return answer([{ n: 1 }]); });
   t.submit(job(1));
   await until(() => log.fail.length === 1);
-  assert.equal(log.calls.length, 4);
+  assert.equal(log.calls.length, 5);
+  const b = interpreter(() => refusal(400, { status: 'INVALID_ARGUMENT', message: 'API key not valid.' }));
+  b.t.submit(job(1));
+  await until(() => b.log.error.length);
+  assert.deepEqual([b.log.error, b.log.calls.length], [['key'], 1]);
 });
 
 test('answers are matched by number, whatever their order', () => {
   const json = { candidates: [{ content: { parts: [{ text: '```json\n{"lines":[{"n":2,"en":"b"},{"n":1,"en":"a"}]}\n```' }] } }] };
-  assert.deepEqual(readResponse(json, 2).map((l) => l.en), ['a', 'b']);
-  assert.throws(() => readResponse({ promptFeedback: { blockReason: 'SAFETY' } }, 1), /SAFETY/);
+  assert.deepEqual(readRows(json, 3).map((l) => l?.en), ['a', 'b', undefined]);
+  assert.throws(() => readRows({ promptFeedback: { blockReason: 'SAFETY' } }, 1), /SAFETY/);
 });
 
 test('Cantonese is asked for as spoken Cantonese', () => {
   assert.match(buildRequest([job(1)]).systemInstruction.parts[0].text, /yue: Cantonese .*never Standard Written Chinese/);
+});
+
+/* ---------- the second reader ---------- */
+
+function second(fetch, more) {
+  const log = { read: [], calls: [] };
+  const gemini = new Gemini({ key: 'k', fetch: async (url, init) => { const c = { model: modelOf(url), body: JSON.parse(init.body) }; log.calls.push(c); return fetch(c, log.calls.length); } });
+  const r = new Reviewer({ gemini, onRead: (line, found) => log.read.push([line.id, found]), pause: 60, spacing: 80, ...more });
+  return { r, log };
+}
+const seenLine = (id, more) => ({ id, rev: 1, from: 'fr', text: `phrase ${id}`, t: { en: `phrase ${id}` }, ...more });
+
+test('lines are read again together after a pause, and only wrong ones come back changed', async () => {
+  const { r, log } = second(() => answer([{ n: 2, misheard: '', meant: '', en: 'better' }]));
+  r.add(seenLine(1)); r.add(seenLine(2)); r.add(seenLine(3));
+  await until(() => log.read.length === 3);
+  assert.equal(log.calls.length, 1);
+  assert.equal(log.calls[0].model, CAREFUL[0]);
+  assert.deepEqual(log.read.map(([id, found]) => [id, found?.en]), [[1, undefined], [2, 'better'], [3, undefined]]);
+  assert.match(log.calls[0].body.contents[0].parts[0].text, /1\. \(French\) phrase 1\n {3}en: phrase 1/);
+});
+
+test('a line that already looks wrong goes to the best model, unless that is switched off', async () => {
+  for (const best of [true, false]) {
+    const { r, log } = second(() => answer([]), { best: () => best, pause: 60_000 });
+    r.add(seenLine(1, { why: 'the numbers do not match: 1200 became 12000' }));
+    await until(() => log.read.length === 1);
+    assert.equal(log.calls[0].model, best ? NEON : CAREFUL[0]);
+    assert.match(log.calls[0].body.systemInstruction.parts[0].text, /line 1, the numbers do not match: 1200 became 12000/);
+  }
+});
+
+test('the hurry at the end of a conversation does not last into the next part', async () => {
+  const { r, log } = second(() => answer([]), { pause: 60_000 });
+  r.add(seenLine(1));
+  r.flush();
+  await until(() => log.read.length === 1 && r.idle);
+  r.add(seenLine(2));
+  await wait(400);
+  assert.equal(log.calls.length, 1, 'the next line waits for company again');
+  r.close();
+});
+
+test('if the second reader is out of reach the quick answers stand', async () => {
+  const { r, log } = second(() => { throw new TypeError('offline'); });
+  r.add(seenLine(1));
+  await until(() => log.calls.length >= CAREFUL.length * 2 && r.idle);
+  await wait(200);
+  assert.equal(log.read.length, 0);
+  assert.equal(log.calls.length, CAREFUL.length * 2);
+});
+
+test('the summary names speakers by language and drops the oldest lines of a very long talk', () => {
+  const body = buildRecap(Array.from({ length: 900 }, (_, i) => ({ lang: 'th', text: `line ${i} ${'x'.repeat(40)}` })), 'en');
+  assert.match(body.systemInstruction.parts[0].text, /Never write "I"/);
+  assert.ok(body.contents[0].parts[0].text.length <= 24_000 && /line 899/.test(body.contents[0].parts[0].text));
 });
 
 test('checking a key', async () => {

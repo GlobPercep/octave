@@ -16,9 +16,13 @@ const SETUP_MS = 10_000;
 const ROTATE_MS = 8 * 60_000;
 const ROTATE_HARD_MS = 9 * 60_000;
 const DRAIN_MS = 5_000;
-const BACKLOG = 300; // pieces of 100 ms kept while there is no connection
+const BACKLOG = 600; // pieces of 100 ms kept while there is no connection
+const SENTENCE = 300; // and of the sentence being spoken, so that it can be heard again after a break
+const LEAD = 20; // sound from just before the first word
+const DEAF_LOUD = 120; // pieces of clear sound without a single word back
+const DEAF_AGAIN_MS = 90_000;
 const STALL_BYTES = 450_000; // about ten seconds of sound that has not left the device
-const MAX_TRIES = 8;
+const MAX_TRIES = 14;
 
 /** Sort a failure into something the app can explain. */
 export function classify(text = '', status = 0) {
@@ -27,7 +31,7 @@ export function classify(text = '', status = 0) {
   if (/api key|api_key|has not been used in project|it is disabled|unregistered callers|unauthenticated|authentication|permission|leaked/.test(s) || status === 401 || status === 403) return 'key';
   if (/quota|resource_exhausted|resource has been exhausted|rate limit|too many requests|billing/.test(s) || status === 429) return 'quota';
   if (/not found|is not supported for|no longer available|unknown model/.test(s) || status === 404) return 'model';
-  if (/language.?codes?\b|(unsupported|invalid|unknown) language/.test(s)) return 'language';
+  if (/language.?codes?\b|vocabulary|(unsupported|invalid|unknown) (language|name|value|json|argument)/.test(s)) return 'setup';
   return 'network';
 }
 
@@ -39,15 +43,17 @@ const toBase64 = (buffer) => {
 };
 
 export class Transcriber {
-  /** handlers: onInterim(id, text, code), onFinal(id, text, code), onState('connecting'|'live'|'reconnecting'), onError(kind, detail) */
-  constructor({ key, onInterim, onFinal, onState, onError, Socket = globalThis.WebSocket }) {
-    Object.assign(this, { key, onInterim, onFinal, onState, onError, Socket });
+  /** words: names and terms to listen for. handlers: onInterim(id, text, code), onFinal(id, text, code), onState('connecting'|'live'|'reconnecting'), onError(kind, detail) */
+  constructor({ key, words = [], onInterim, onFinal, onState, onError, Socket = globalThis.WebSocket }) {
+    Object.assign(this, { key, words, onInterim, onFinal, onState, onError, Socket });
     this.model = 0;
     this.hints = true;
     this.active = null;
     this.next = null;
     this.retiring = new Set();
     this.backlog = [];
+    this.broken = null; // a sentence that was cut off by a lost connection: { id, text }
+    this.loud = 0;
     this.count = 0;
     this.tries = 0;
     this.wanted = false;
@@ -63,10 +69,14 @@ export class Transcriber {
 
   get running() { return this.wanted; }
 
-  push(buffer) {
+  /** level: how loud this piece is, 0 to 32767. */
+  push(buffer, level = 0) {
     if (!this.wanted) return;
     const s = this.active;
     if (s?.ready && s.ws.readyState === 1) {
+      // Someone has been talking for a good while and nothing comes back: start afresh.
+      if (level > 700) this.loud++;
+      if (this.loud > DEAF_LOUD && Date.now() - (this.deafAt || 0) > DEAF_AGAIN_MS) { this.deafAt = Date.now(); this.loud = 0; this.#lost(s, 'No words came back'); this.backlog.push(buffer); return; }
       if (s.ws.bufferedAmount > STALL_BYTES) this.#lost(s, 'The connection stalled');
       else return this.#sendAudio(s, buffer);
     }
@@ -100,6 +110,7 @@ export class Transcriber {
     this.active = this.next = null;
     this.retiring.clear();
     this.backlog = [];
+    this.#giveUpBroken();
     for (const s of all) { this.#finishInterim(s); this.#hangUp(s); }
   }
 
@@ -124,6 +135,7 @@ export class Transcriber {
       const waiting = this.backlog;
       this.backlog = [];
       for (const b of waiting) this.#sendAudio(s, b);
+      if (this.broken) this.brokenTimer = setTimeout(() => this.#giveUpBroken(), 12_000);
       this.#scheduleRotation();
     }, (error) => {
       if (this.active !== s) return;
@@ -135,9 +147,11 @@ export class Transcriber {
   #recover(error) {
     if (!this.wanted) return;
     const kind = error?.kind || 'network';
-    if (kind === 'language' && this.hints) { this.hints = false; return this.#connect(); }
+    // Taught names first, then the list of languages: the service may not take one of them.
+    if (kind === 'setup' && this.words.length) { this.words = []; return this.#connect(); }
+    if (kind === 'setup' && this.hints) { this.hints = false; return this.#connect(); }
     if ((kind === 'model' || kind === 'quota') && this.model < SPEECH_MODELS.length - 1) { this.model++; return this.#connect(); }
-    if (kind !== 'network' && kind !== 'language') { this.close(); return this.onError?.(kind, error.message); }
+    if (kind !== 'network' && kind !== 'setup') { this.close(); return this.onError?.(kind, error.message); }
     if (++this.tries > MAX_TRIES) { this.close(); return this.onError?.('network', error?.message); }
     this.onState?.('reconnecting');
     clearTimeout(this.retry);
@@ -145,7 +159,7 @@ export class Transcriber {
   }
 
   #open() {
-    const s = { n: ++this.count, line: 0, ready: false, interim: '', id: null, talking: false, closing: false, inbox: Promise.resolve() };
+    const s = { n: ++this.count, line: 0, ready: false, interim: '', id: null, sentence: [], talking: false, closing: false, inbox: Promise.resolve() };
     s.opened = new Promise((resolve, reject) => {
       const fail = (message, kind) => { clearTimeout(timer); reject(Object.assign(new Error(message), { kind: kind || classify(message) })); };
       const timer = setTimeout(() => { fail('No answer from the speech service', 'network'); this.#hangUp(s); }, SETUP_MS);
@@ -155,7 +169,7 @@ export class Transcriber {
         setup: {
           model: `models/${SPEECH_MODELS[this.model]}`,
           generationConfig: { responseModalities: ['TEXT'] },
-          inputAudioTranscription: this.hints ? { languageCodes: HINTS } : {},
+          inputAudioTranscription: { ...(this.hints && { languageCodes: HINTS }), ...(this.words.length && { customVocabulary: this.words.slice(0, 100) }) },
         },
       });
       ws.onmessage = ({ data }) => {
@@ -186,6 +200,12 @@ export class Transcriber {
   #lost(s, message, kind) {
     if (s.closing) return;
     s.ready = false;
+    if (s === this.active && this.wanted) {
+      // Keep the sound of the sentence that was cut off, to hear it again on the next connection.
+      if (s.interim) { this.#giveUpBroken(); this.broken = { id: s.id, text: s.interim }; s.interim = ''; s.id = null; }
+      this.backlog = [...s.sentence, ...this.backlog].slice(-BACKLOG);
+      s.sentence = [];
+    }
     this.#finishInterim(s);
     this.#hangUp(s);
     if (this.retiring.delete(s) || s !== this.active) return;
@@ -238,8 +258,9 @@ export class Transcriber {
   #read(s, message) {
     const interim = message.serverContent?.interimInputTranscription;
     const final = message.serverContent?.inputTranscription;
+    if (interim || final) this.loud = 0;
     if (interim?.text?.trim()) {
-      s.id ??= `${s.n}.${++s.line}`;
+      s.id ??= this.#takeBroken() ?? `${s.n}.${++s.line}`;
       s.interim = interim.text.trim();
       s.talking = true;
       if (!this.retiring.has(s)) this.onInterim?.(s.id, s.interim, interim.languageCode);
@@ -247,9 +268,10 @@ export class Transcriber {
     if (final && typeof final.text === 'string') {
       const text = final.text.trim();
       if (text) {
-        const id = s.id ?? `${s.n}.${++s.line}`;
+        const id = s.id ?? this.#takeBroken() ?? `${s.n}.${++s.line}`;
         s.id = null;
         s.interim = '';
+        s.sentence = s.sentence.slice(-5);
         this.onFinal?.(id, text, final.languageCode);
       } else this.#finishInterim(s);
       s.talking = false;
@@ -261,6 +283,17 @@ export class Transcriber {
     if (message.goAway && s === this.active) this.#rotate();
   }
 
+  /** The sentence that was cut off is being heard again: carry on in the same place. */
+  #takeBroken() { const id = this.broken?.id; this.broken = null; clearTimeout(this.brokenTimer); return id; }
+
+  /** It was not heard again, so keep the words there were. */
+  #giveUpBroken() {
+    clearTimeout(this.brokenTimer);
+    const b = this.broken;
+    this.broken = null;
+    if (b) this.onFinal?.(b.id, b.text, undefined);
+  }
+
   /** No finished version is coming, so keep the last words that were heard. */
   #finishInterim(s) {
     if (!s.interim || !s.id) return;
@@ -270,7 +303,12 @@ export class Transcriber {
     this.onFinal?.(id, interim, undefined);
   }
 
-  #sendAudio(s, buffer) { this.#send(s, { realtimeInput: { audio: { data: toBase64(buffer), mimeType: 'audio/pcm;rate=16000' } } }); }
+  #sendAudio(s, buffer) {
+    s.sentence.push(buffer);
+    const most = s.interim || s.talking ? SENTENCE : LEAD;
+    if (s.sentence.length > most) s.sentence.splice(0, s.sentence.length - most);
+    this.#send(s, { realtimeInput: { audio: { data: toBase64(buffer), mimeType: 'audio/pcm;rate=16000' } } });
+  }
 
   #send(s, message) { try { s.ws.send(JSON.stringify(message)); } catch { /* onclose reports it */ } }
 }
