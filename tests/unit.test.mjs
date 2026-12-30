@@ -8,6 +8,8 @@ import { Gemini, FAST, CAREFUL, HARD, NEON, checkKey, readLimit, untilReset } fr
 import { Translator, Reviewer, buildRequest, readRows } from '../js/translator.js';
 import { correct, numberTrouble, numbersIn, wrongLanguage } from '../js/checks.js';
 import { buildRecap } from '../js/recap.js';
+import { Keeper, SCRIBE, LISTENERS, hear, toWav } from '../js/clips.js';
+import { PHRASES, findPhrases } from '../js/phrases.js';
 import { tooNoisy } from '../js/mic.js';
 import { DEMO } from '../js/demo.js';
 
@@ -249,6 +251,100 @@ test('background noise is told from a quiet room', () => {
   assert.equal(tooNoisy(talk(1500)), true);
   assert.equal(tooNoisy(talk(1500).slice(0, 40)), false, 'not before there is enough to go on');
   assert.equal(tooNoisy(Array(100).fill(40)), false, 'nobody is talking');
+});
+
+/* ---------- without a connection ---------- */
+
+const pieces = (keeper, plan) => { let n = 0; for (const [count, level] of plan) for (let i = 0; i < count; i++) keeper.push(new Int16Array(1600).fill(++n).buffer, level); };
+function keeper() {
+  const log = { starts: 0, clips: [] };
+  const k = new Keeper({ onStart: () => log.starts++, onClip: (s) => log.clips.push([s[0], s.length / 1600]) });
+  k.start();
+  return { k, log };
+}
+
+test('offline, speech is cut into lines, with a little sound before and after', () => {
+  const { k, log } = keeper();
+  pieces(k, [[20, 40], [15, 2000], [5, 60], [10, 1800], [20, 40], [1, 3000], [20, 40], [12, 2500]]);
+  assert.deepEqual(log.clips, [[16, 5 + 15 + 5 + 10 + 4]], 'a breath does not end a line, a click is not one');
+  k.stop();
+  assert.equal(log.clips.length, 2, 'the last words are kept too');
+  assert.equal(log.starts, 2);
+});
+
+test('offline, long speech is cut at its quietest moment and nothing is lost', () => {
+  const { k, log } = keeper();
+  pieces(k, [[235, 2000], [1, 300], [200, 2000]]);
+  k.stop();
+  assert.equal(log.clips.length, 2);
+  assert.equal(log.clips[0][1] + log.clips[1][1], 436);
+  assert.equal(log.clips[1][0], 236, 'the cut is at the quiet piece');
+});
+
+test('offline, a quiet voice in a quiet room is kept', () => {
+  const { k, log } = keeper();
+  pieces(k, [[30, 12], [20, 45], [20, 12]]);
+  k.stop();
+  assert.deepEqual(log.clips, [[26, 5 + 20 + 4]]);
+});
+
+test('offline in a noisy place, everything is kept', () => {
+  const { k, log } = keeper();
+  pieces(k, [[300, 1500]]);
+  k.stop();
+  assert.equal(log.clips.reduce((n, c) => n + c[1], 0), 300);
+});
+
+test('kept sound becomes a proper WAV file', () => {
+  const wav = Buffer.from(toWav(Int16Array.from([1, -2, 300])), 'base64');
+  assert.equal(wav.length, 50);
+  assert.equal(wav.toString('latin1', 0, 4) + wav.toString('latin1', 8, 12), 'RIFFWAVE');
+  assert.deepEqual([wav.readUInt32LE(24), wav.readUInt32LE(40), wav.readInt16LE(46)], [16000, 6, -2]);
+});
+
+const written = (part) => ({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [part] } }] }) });
+test('kept lines go to the specialist, and the ones it cannot do go to another model together', async () => {
+  const seen = [];
+  const gemini = new Gemini({ key: 'k', fetch: async (url, init) => {
+    const body = JSON.parse(init.body);
+    seen.push([modelOf(url), body.contents[0].parts.filter((p) => p.inlineData).length]);
+    if (modelOf(url) !== SCRIBE) return written({ text: JSON.stringify({ lines: [{ n: 2, from: 'yue', text: '' }, { n: 1, from: 'th', text: 'ขอบคุณ' }] }) });
+    return seen.length === 1 ? written({ audioTranscription: { text: 'Good morning.', languageCode: 'en-US' } }) : written({ text: '' });
+  } });
+  const found = await hear(gemini, [1, 2, 3].map(() => new Int16Array(1600)), ['Priyanka']);
+  assert.deepEqual(found, [{ text: 'Good morning.', code: 'en-US' }, { text: 'ขอบคุณ', code: 'th' }, { text: '', code: 'yue' }]);
+  assert.deepEqual(seen, [[SCRIBE, 1], [SCRIBE, 1], [SCRIBE, 1], [LISTENERS[0], 2]]);
+});
+
+test('when the connection goes, the recogniser hands over what it had not finished', async () => {
+  const { t, log, sockets } = ear();
+  await until(() => log.state.includes('live'));
+  for (let i = 0; i < 30; i++) t.push(sound());
+  sockets[0].reply({ serverContent: { interimInputTranscription: { text: 'The train' } } });
+  await until(() => log.interim.length === 1);
+  for (let i = 0; i < 10; i++) t.push(sound());
+  const left = t.leave();
+  assert.equal(left.id, log.interim[0][0]);
+  assert.equal(left.sound.length, 30);
+  assert.equal(log.final.length, 0, 'the half sentence is not written down as if it were whole');
+  assert.equal(t.running, false);
+});
+
+test('every phrase is there in every language, in the right script', () => {
+  const all = PHRASES.flatMap((g) => g.list);
+  assert.ok(all.length > 65);
+  for (const p of all) for (const id of ORDER) { assert.ok(p[id], `${p.en}: ${id}`); assert.equal(wrongLanguage(id, p[id]), false, p[id]); }
+  assert.equal(new Set(all.map((p) => p.en)).size, all.length);
+});
+
+test('phrases are found by a word in either language or by topic', () => {
+  const found = (q, langs) => findPhrases(q, langs).flatMap((g) => g.list.map((p) => p.en));
+  assert.deepEqual(found('allerg peanut', ['th']), ['I’m allergic to peanuts.']);
+  assert.ok(found('toilettes', ['fr']).includes('Where is the toilet?'));
+  assert.ok(found('hopital', ['fr']).length, 'without accents');
+  assert.ok(found('ห้องน้ำ', ['th']).length);
+  assert.ok(found('emergency', ['ko']).includes('Help!'));
+  assert.deepEqual(found('zzz', ['ko']), []);
 });
 
 /* ---------- checks without a model ---------- */

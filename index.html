@@ -39,6 +39,7 @@
     <g id="i-more" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9.5 6 6 6-6"/></g>
     <g id="i-mute" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.7v4.6h3l4.3 3.6V6.1L7.5 9.7zM15.6 9.8l4.4 4.4M20 9.8l-4.4 4.4"/></g>
     <g id="i-turn" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12a7 7 0 0 1 12-4.9L19.5 9.5M19.5 4.8v4.7h-4.7M19 12a7 7 0 0 1-12 4.9L4.5 14.5M4.5 19.2v-4.7h4.7"/></g>
+    <g id="i-book" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5.5A2.5 2.5 0 0 1 7.5 3H19v15H7.5A2.5 2.5 0 0 0 5 20.5M5 5.5v15A2.5 2.5 0 0 0 7.5 21H19v-3M9 7.5h6M9 11h4"/></g>
     <g id="i-plus" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></g>
   </defs>
 </svg>
@@ -47,12 +48,13 @@
   <div class="bloom" aria-hidden="true"></div>
   <header class="bar">
     <div class="brand"><svg class="mark" viewBox="0 0 64 28" aria-hidden="true"></svg>octave</div>
+    <button class="icon" id="openPhrases" aria-label="Phrases"><svg viewBox="0 0 24 24"><use href="#i-book"/></svg></button>
     <button class="icon" id="openTalks" aria-label="Saved conversations"><svg viewBox="0 0 24 24"><use href="#i-talks"/></svg></button>
     <button class="icon" id="openSettings" aria-label="Settings"><svg viewBox="0 0 24 24"><use href="#i-tune"/></svg></button>
   </header>
   <div class="intro">
     <h1>Translate into</h1>
-    <p>Speak any of these nine. Octave hears which one it is.</p>
+    <p id="lead">Speak any of these nine. Octave hears which one it is.</p>
   </div>
   <div class="picker">
     <canvas aria-hidden="true"></canvas>
@@ -61,7 +63,9 @@
   <footer class="begin">
     <button class="cta" id="start"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mic"/></svg><span>Start listening</span></button>
     <button class="cta soft" id="startFace"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-face"/></svg><span>Face to face</span></button>
+    <button class="cta soft" id="offPhrases" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-book"/></svg><span>Phrases</span></button>
     <div class="aside">
+      <button class="quiet" id="pending" hidden></button>
       <button class="quiet" id="demo">Watch a demo</button>
       <button class="quiet" id="install" hidden>Install the app</button>
     </div>
@@ -157,6 +161,14 @@
   <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
   <p></p>
   <div class="tools"><button class="side hear"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-say"/></svg>Hear it</button><button class="side slow">Slowly</button><button class="side turn-round"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-turn"/></svg>Turn</button></div>
+</dialog>
+
+<dialog id="phrases" class="sheet tallest" aria-labelledby="phrasesTitle">
+  <form method="dialog"><button class="icon shut" aria-label="Close"><svg viewBox="0 0 24 24"><use href="#i-close"/></svg></button></form>
+  <h2 id="phrasesTitle">Phrases</h2>
+  <div class="find"><input id="findPhrase" type="search" placeholder="Search" aria-label="Search phrases" autocomplete="off" autocorrect="off" spellcheck="false"><label class="who"><span></span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-more"/></svg><select id="phraseLang" aria-label="Show phrases in"></select></label></div>
+  <div class="jump" role="group" aria-label="Topics"></div>
+  <div class="phrases"></div>
 </dialog>
 
 <dialog id="talks" class="sheet" aria-labelledby="talksTitle">

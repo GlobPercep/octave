@@ -23,11 +23,11 @@ after(async () => { await browser?.close(); site?.server.close(); });
 
 const SAY = { zh: '普通话译文', yue: '廣東話譯文', en: 'English translation', fr: 'Traduction française', es: 'Traducción', id: 'Terjemahan', ko: '번역문', ja: '翻訳文', th: 'คำแปล' };
 
-async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, settings, permissions = ['microphone'], translate, review, recap, setup } = {}) {
+async function open({ key = 'good-key-1234', size = { width: 390, height: 844 }, targets, settings, permissions = ['microphone'], translate, review, recap, setup, scribe } = {}) {
   const context = await browser.newContext({ viewport: size, permissions, locale: 'en-US' });
   context.setDefaultTimeout(12000);
   const page = await context.newPage();
-  const google = { sockets: [], texts: [], reviews: [], recaps: [], errors: [] };
+  const google = { sockets: [], texts: [], reviews: [], recaps: [], heard: [], errors: [] };
   page.on('pageerror', (e) => google.errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) google.errors.push(m.text()); });
   if (key) await page.addInitScript(([k, t, more]) => { if (!localStorage['octave.settings']) localStorage['octave.settings'] = JSON.stringify({ key: k, ...(t && { targets: t }), ...more }); }, [key, targets, settings]);
@@ -53,8 +53,9 @@ async function open({ key = 'good-key-1234', size = { width: 390, height: 844 },
     }
     const body = request.postDataJSON();
     const reply = (value) => route.fulfill({ headers, json: { candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }] } });
-    const asked = body.generationConfig.responseSchema.properties;
     body.model = request.url().match(/models\/([^:]+):/)[1];
+    if (body.model === 'gemini-transcribe-1') { google.heard.push(body); return route.fulfill({ headers, json: { candidates: [{ content: { parts: [{ text: scribe?.(google.heard.length) ?? `Kept line ${google.heard.length}.` }] } }] } }); }
+    const asked = body.generationConfig.responseSchema.properties;
     if (body.model === 'gemini-4-neon') return route.fulfill({ status: 429, headers, json: { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded, limit: 0, model: gemini-4-neon', details: [{ violations: [{ quotaId: 'GenerateContentInputTokensPerModelPerDay-FreeTier' }] }] } } });
     if (asked.points) { google.recaps.push(body); return reply(recap || { title: 'A short talk', points: ['Meet at nine.'] }); }
     if (!asked.lines.items.properties.sense) { google.reviews.push(body); return reply({ lines: review?.(body) || [] }); }
@@ -350,6 +351,101 @@ test('afterwards: a summary, a name for the conversation, and carrying on', asyn
   await page.click('.list .open');
   await page.click('#share');
   assert.match(await page.evaluate(() => window.shared.text), /Dinner plans\n• The Thai speaker is allergic to peanuts\./);
+  await done();
+});
+
+// A microphone that speaks when told to.
+const voice = (page) => page.addInitScript(() => {
+  navigator.mediaDevices.getUserMedia = async () => {
+    const ctx = new AudioContext();
+    const out = ctx.createMediaStreamDestination();
+    const [tone, loud, hiss, soft] = [ctx.createOscillator(), ctx.createGain(), ctx.createOscillator(), ctx.createGain()];
+    loud.gain.value = 0; soft.gain.value = 0.0008; hiss.frequency.value = 900;
+    tone.connect(loud).connect(out); hiss.connect(soft).connect(out); tone.start(); hiss.start();
+    window.talk = async (ms) => { loud.gain.value = 0.3; await new Promise((r) => setTimeout(r, ms)); loud.gain.value = 0; await new Promise((r) => setTimeout(r, 1500)); };
+    return out.stream;
+  };
+});
+const clipsLeft = (page) => page.evaluate(() => new Promise((r) => { const o = indexedDB.open('octave'); o.onsuccess = () => { const c = o.result.transaction('clips').objectStore('clips').count(); c.onsuccess = () => { o.result.close(); r(c.result); }; }; }));
+
+test('without internet: phrases work, a conversation is kept, and it is written down later', async () => {
+  const { page, google, done } = await open({ targets: ['en', 'th'] });
+  await voice(page);
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await page.waitForFunction(() => navigator.serviceWorker.controller || navigator.serviceWorker.ready.then((r) => r.active?.state === 'activated'));
+  await page.context().setOffline(true);
+  await page.reload();
+  await page.waitForSelector('#lead:text("No internet")');
+  assert.equal(await page.innerText('#start'), 'Record for later');
+  await page.click('#offPhrases');
+  assert.equal(await page.inputValue('#phraseLang'), 'th');
+  await page.fill('#findPhrase', 'peanut');
+  await page.click('.phrase .open');
+  assert.equal(await page.textContent('#big p'), 'ฉันแพ้ถั่วลิสง');
+  await page.click('#big .shut');
+  await page.click('#phrases .shut');
+  await page.click('#start');
+  await page.waitForFunction(() => window.talk);
+  assert.equal(await page.textContent('#status'), 'No internet');
+  await page.evaluate(() => window.talk(1200));
+  await page.evaluate(() => window.talk(900));
+  await page.waitForFunction(() => document.querySelectorAll('.said .text.kept').length === 2 && [...document.querySelectorAll('.said .text.kept')].every((x) => /\d s of sound kept/.test(x.textContent)));
+  await page.click('#end');
+  await page.waitForSelector('.later:text("2 lines are kept")');
+  assert.equal(await clipsLeft(page), 2);
+  await page.reload(); // even if the app is closed in between
+  await page.waitForSelector('#lead:text("No internet")');
+  await page.context().setOffline(false);
+  await page.click('#pending:text("Translate the 2 lines kept offline")');
+  await page.waitForFunction(() => document.querySelectorAll('.into .text').length === 2 && !document.querySelector('.wait'));
+  assert.deepEqual(await page.locator('.said .text').allInnerTexts(), ['Kept line 1.', 'Kept line 2.']);
+  assert.deepEqual(await page.locator('.into .text').allInnerTexts(), [SAY.th, SAY.th]);
+  assert.equal(google.heard.length, 2);
+  await page.waitForFunction(() => !document.querySelector('.later, .busy'));
+  assert.equal(await clipsLeft(page), 0);
+  await page.click('#back');
+  await page.waitForFunction(() => document.querySelector('#pending').hidden);
+  await done();
+});
+
+test('the internet goes and comes back in the middle of a conversation, and no line is lost', async () => {
+  const { page, google, heard, done } = await open({ targets: ['en', 'zh'] });
+  await voice(page);
+  await page.reload();
+  await page.click('#start');
+  const s = await heard();
+  s.say('This was heard at once.', 'en-US');
+  await page.waitForSelector('.turn');
+  await page.waitForTimeout(400);
+  await page.context().setOffline(true);
+  await page.waitForFunction(() => document.querySelector('#status').textContent === 'No internet');
+  await page.evaluate(() => window.talk(1000));
+  await page.waitForSelector('.said .text.kept');
+  await page.context().setOffline(false);
+  const again = await heard(1);
+  again.say('And this afterwards.', 'en-US');
+  await page.waitForFunction(() => document.querySelectorAll('.into:not(.wait):not(.lost)').length === 3);
+  assert.deepEqual(await page.locator('.said .text').allInnerTexts(), ['This was heard at once.', 'Kept line 1.', 'And this afterwards.']);
+  assert.equal(await page.textContent('#status'), 'Listening');
+  assert.equal(google.heard.length, 1);
+  await done();
+});
+
+test('a connection that looks fine but lets nothing through is treated as none', async () => {
+  let shut = true;
+  const { page, google, done } = await open({ targets: ['en', 'zh'], setup: (s) => { if (!shut) s.ws.send(JSON.stringify({ setupComplete: {} })); } });
+  await voice(page);
+  await page.route(/v1beta\/models\?pageSize/, (r) => (shut ? r.abort() : r.fallback()));
+  await page.reload();
+  await page.click('#start');
+  await page.waitForFunction(() => window.talk);
+  await page.evaluate(() => window.talk(1000)); // said while still connecting
+  await page.waitForFunction(() => document.querySelector('#status').textContent === 'No internet', null, { timeout: 15000 });
+  await page.waitForSelector('.said .text:has-text("of sound kept")');
+  shut = false;
+  await page.waitForFunction(() => document.querySelector('#status').textContent === 'Listening', null, { timeout: 15000 });
+  await page.waitForSelector('.said .text:has-text("Kept line 1.")');
+  assert.equal(google.heard.length, 1);
   await done();
 });
 

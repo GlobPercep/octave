@@ -102,6 +102,17 @@ export class Transcriber {
     this.close();
   }
 
+  /** There is no connection. Hand over the sound nobody has heard yet, and the line it belongs to. */
+  leave() {
+    const s = this.active;
+    const mid = this.broken?.id ?? (s?.interim ? s.id : null);
+    const sound = [...(s?.interim || s?.talking ? s.sentence : []), ...this.backlog];
+    this.#takeBroken();
+    if (s) { s.interim = ''; s.id = null; }
+    this.close();
+    return { sound, id: mid };
+  }
+
   close() {
     this.wanted = false;
     clearTimeout(this.retry);
