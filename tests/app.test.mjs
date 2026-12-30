@@ -628,6 +628,10 @@ describe('on the device', { concurrency: 3 }, () => {
     await page.click('#getReady');
     await page.click('#getOffline');
     await page.waitForFunction(async () => (await (await caches.open('offline-1')).keys()).length === 3);
+    // Size, progress and button are in sight without scrolling, whatever the screen.
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.evaluate(() => { document.querySelector('#offline').scrollTop = 0; });
+    assert.ok(await page.evaluate(() => ['#offlineNote', '#offline .progress', '#getOffline'].every((q) => { const r = document.querySelector(q).getBoundingClientRect(); return r.height && document.querySelector(q).contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); })));
     await page.click('#getOffline:has-text("Stop")');
     await page.waitForSelector('#getOffline:has-text("Download")');
     await page.waitForSelector('#offlineNote:has-text("left to download")');

@@ -274,7 +274,11 @@ select.second { border: 0; font: inherit; font-weight: 600; appearance: none; -w
 .pick.away { opacity: .42; }
 .progress { height: 8px; border-radius: 8px; background: var(--wash); overflow: hidden; margin-top: 14px; }
 .progress i { display: block; height: 100%; border-radius: 8px; background: linear-gradient(90deg, #ff4d66, #ffc21a, #2fc96f, #2f95ff, #cf63f0); width: 0; transition: width .25s; }
-#offline .cta { margin-top: 18px; position: sticky; bottom: 0; }
+#offline { padding-bottom: 0; }
+#offline .foot { position: sticky; bottom: 0; margin-top: 16px; padding: 2px 0 calc(var(--bottom) + 22px); background: #fff; }
+#offline .foot::before { content: ''; position: absolute; inset: -18px 0 100%; background: linear-gradient(#fff0, #fff); pointer-events: none; }
+#offline .foot .fine { margin-top: 0; }
+#offline .cta { margin-top: 14px; }
 #offline .fine { font-size: 15px; color: var(--ink-2); }
 #offline .problem { color: var(--alert); font-weight: 500; margin-top: 10px; }
 .chip:disabled { opacity: .55; }

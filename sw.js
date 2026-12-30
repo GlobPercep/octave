@@ -1,6 +1,6 @@
 // Keeps the whole app on the device, so it opens at once and without a connection.
 // The version comes from the files themselves: run `npm run stamp` after changing any of them.
-const VERSION = 'd7d738e96c';
+const VERSION = '66f4a0280f';
 const CACHE = `octave-${VERSION}`;
 const FILES = ['./', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/languages.js', 'js/mic.js', 'js/pcm-worklet.js', 'js/transcriber.js', 'js/translator.js', 'js/gemini.js', 'js/checks.js', 'js/recap.js', 'js/strings.js', 'js/store.js', 'js/demo.js', 'js/clips.js', 'js/phrases.js',
